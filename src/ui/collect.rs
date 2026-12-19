@@ -1,0 +1,263 @@
+use super::widgets::*;
+use super::{theme::*, App};
+use crate::db::{Filter, SearchRow};
+use crate::scraper::{self, Cmd, Event, SearchParams};
+use eframe::egui::{self, RichText};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+pub struct RunState {
+    pub tx: Sender<Cmd>,
+    pub rx: Receiver<Event>,
+    pub search_id: i64,
+    pub page: u32,
+    pub total: u32,
+    pub rows: i64,
+    pub prompt: Option<String>,
+}
+
+pub struct CollectState {
+    pub params: SearchParams,
+    pub run: Option<RunState>,
+    pub logs: Vec<String>,
+    pub searches: Vec<SearchRow>,
+    pub searches_dirty: bool,
+    pub result: Option<(bool, String)>,
+}
+
+impl CollectState {
+    pub fn new() -> Self {
+        let today = chrono::Local::now().date_naive();
+        let params = SearchParams {
+            trade_type: "Import".into(),
+            date_from: (today - chrono::Duration::days(180)).format("%Y-%m-%d").to_string(),
+            date_to: today.format("%Y-%m-%d").to_string(),
+            ..Default::default()
+        };
+        CollectState { params, run: None, logs: vec![], searches: vec![], searches_dirty: true, result: None }
+    }
+
+    pub fn running(&self) -> bool {
+        self.run.is_some()
+    }
+}
+
+impl App {
+    /// Drains events from the scraper thread.
+    pub fn poll_collect(&mut self) {
+        let mut finished: Option<(bool, String)> = None;
+        if let Some(run) = &mut self.collect.run {
+            while let Ok(ev) = run.rx.try_recv() {
+                match ev {
+                    Event::Log(l) => self.collect.logs.push(l),
+                    Event::Progress { search_id, page, total, rows } => {
+                        run.search_id = search_id;
+                        run.page = page;
+                        run.total = total;
+                        run.rows = rows;
+                        run.prompt = None;
+                    }
+                    Event::NeedUser(m) => {
+                        self.collect.logs.push(format!("Paused: {m}"));
+                        run.prompt = Some(m);
+                    }
+                    Event::Finished { search_id, ok, msg } => {
+                        run.search_id = search_id;
+                        finished = Some((ok, msg));
+                    }
+                }
+            }
+        }
+        if let Some((ok, msg)) = finished {
+            self.collect.logs.push(msg.clone());
+            self.collect.run = None;
+            self.collect.result = Some((ok, msg.clone()));
+            self.collect.searches_dirty = true;
+            self.data_changed();
+            self.toast(if ok { msg } else { format!("Collection stopped: {msg}") });
+        }
+    }
+
+    fn start_run(&mut self, resume: Option<(i64, u32)>, params: SearchParams) {
+        let (etx, erx) = std::sync::mpsc::channel();
+        let (ctx_tx, crx) = std::sync::mpsc::channel();
+        let repaint_ctx = self.ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
+        scraper::start(params, resume, self.settings.clone(), etx, crx, repaint);
+        self.collect.run = Some(RunState { tx: ctx_tx, rx: erx, search_id: resume.map(|r| r.0).unwrap_or(0), page: 0, total: 0, rows: 0, prompt: None });
+        self.collect.logs.clear();
+        self.collect.result = None;
+    }
+
+    pub fn show_collect(&mut self, ui: &mut egui::Ui) {
+        if self.collect.searches_dirty {
+            self.collect.searches_dirty = false;
+            self.collect.searches = self.db.list_searches().unwrap_or_default();
+        }
+        heading(ui, "Collect data");
+        muted(ui, "Fill the fields below. The app opens a browser window, searches the website for you and saves every result page.");
+        ui.add_space(6.0);
+
+        let running = self.collect.running();
+        let mut start = false;
+        card(ui, "New search", |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                let p = &mut self.collect.params;
+                ui.horizontal(|ui| {
+                    ui.label("Type");
+                    ui.selectable_value(&mut p.trade_type, "Import".to_string(), "Import");
+                    ui.selectable_value(&mut p.trade_type, "Export".to_string(), "Export");
+                });
+                egui::Grid::new("collect_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    let w = 360.0;
+                    ui.label("Product / keyword");
+                    ui.add(egui::TextEdit::singleline(&mut p.product).hint_text("several: separate with commas").desired_width(w));
+                    ui.end_row();
+                    ui.label("HS code");
+                    ui.add(egui::TextEdit::singleline(&mut p.hs_code).hint_text("4-12 digits, several separated by commas").desired_width(w));
+                    ui.end_row();
+                    ui.label("Importer");
+                    ui.add(egui::TextEdit::singleline(&mut p.importer).desired_width(w));
+                    ui.end_row();
+                    ui.label("Exporter");
+                    ui.add(egui::TextEdit::singleline(&mut p.exporter).desired_width(w));
+                    ui.end_row();
+                    ui.label("Importer country");
+                    ui.add(egui::TextEdit::singleline(&mut p.importer_country).hint_text("e.g. India").desired_width(w));
+                    ui.end_row();
+                    ui.label("Exporter country");
+                    ui.add(egui::TextEdit::singleline(&mut p.exporter_country).hint_text("e.g. Vietnam").desired_width(w));
+                    ui.end_row();
+                    ui.label("Date from / to");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut p.date_from).hint_text("YYYY-MM-DD").desired_width(110.0));
+                        ui.add(egui::TextEdit::singleline(&mut p.date_to).hint_text("YYYY-MM-DD").desired_width(110.0));
+                    });
+                    ui.end_row();
+                });
+            });
+            ui.add_space(6.0);
+            let p = &self.collect.params;
+            let has_term = ![&p.product, &p.hs_code, &p.importer, &p.exporter, &p.importer_country, &p.exporter_country]
+                .iter()
+                .all(|s| s.trim().is_empty());
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!running && has_term, egui::Button::new(RichText::new("Start collecting").color(egui::Color32::WHITE)).fill(ACCENT)).clicked() {
+                    start = true;
+                }
+                if !has_term {
+                    muted(ui, "Enter at least one search term.");
+                }
+                muted(ui, &format!("Pages are collected with a {:.0}-{:.0} s pause between them (change in Settings).", self.settings.min_delay_s, self.settings.max_delay_s));
+            });
+        });
+        if start {
+            let params = self.collect.params.clone();
+            self.start_run(None, params);
+        }
+
+        // live status
+        let mut cont = false;
+        let mut stop = false;
+        if let Some(run) = &self.collect.run {
+            ui.add_space(8.0);
+            card(ui, "Running", |ui| {
+                if run.total > 0 {
+                    ui.add(egui::ProgressBar::new(run.page as f32 / run.total as f32).text(format!("Page {} of {}  |  {} rows saved", run.page, run.total, int(run.rows))));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Starting...");
+                    });
+                }
+                if let Some(msg) = &run.prompt {
+                    ui.add_space(6.0);
+                    egui::Frame::new().fill(egui::Color32::from_rgb(253, 246, 233)).corner_radius(6).inner_margin(10).show(ui, |ui| {
+                        ui.label(RichText::new(msg).color(WARN));
+                        ui.horizontal(|ui| {
+                            if ui.button("Continue").clicked() {
+                                cont = true;
+                            }
+                            if ui.button("Stop and keep what was collected").clicked() {
+                                stop = true;
+                            }
+                        });
+                    });
+                } else if ui.button("Stop after this page").clicked() {
+                    stop = true;
+                }
+            });
+        }
+        if let Some(run) = &mut self.collect.run {
+            if cont {
+                let _ = run.tx.send(Cmd::Continue);
+                run.prompt = None;
+            }
+            if stop {
+                let _ = run.tx.send(Cmd::Stop);
+            }
+        }
+        if let Some((ok, msg)) = &self.collect.result {
+            ui.add_space(6.0);
+            ui.colored_label(if *ok { GOOD } else { WARN }, msg);
+        }
+
+        ui.add_space(8.0);
+        let mut open_search = None;
+        let mut resume = None;
+        let mut delete = None;
+        card(ui, "Log", |ui| {
+            egui::ScrollArea::vertical().id_salt("collect_log").max_height(110.0).stick_to_bottom(true).show(ui, |ui| {
+                if self.collect.logs.is_empty() {
+                    muted(ui, "Nothing yet.");
+                }
+                for l in &self.collect.logs {
+                    ui.label(RichText::new(l).size(12.0).color(MUTED));
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "Saved searches", |ui| {
+            egui::ScrollArea::vertical().id_salt("collect_hist").max_height(260.0).show(ui, |ui| {
+                if self.collect.searches.is_empty() {
+                    muted(ui, "No searches saved yet.");
+                }
+                for s in &self.collect.searches {
+                    let params: SearchParams = serde_json::from_str(&s.params_json).unwrap_or_default();
+                    let desc = [&params.product, &params.hs_code, &params.importer, &params.exporter, &params.importer_country, &params.exporter_country]
+                        .iter()
+                        .filter(|x| !x.trim().is_empty())
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("#{}", s.id)).strong());
+                        ui.label(format!("{}  {}  {}", s.created_at, s.trade_type, desc));
+                        ui.label(RichText::new(format!("{} rows, page {}/{}, {}", int(s.rows), s.pages_done, s.pages_total, s.status)).color(MUTED));
+                        if ui.small_button("View data").clicked() {
+                            open_search = Some(s.id);
+                        }
+                        let unfinished = s.status != "done";
+                        if unfinished && !running && ui.small_button("Resume").on_hover_text("Continue from the page after the last saved one").clicked() {
+                            resume = Some((s.id, s.pages_done as u32, params.clone()));
+                        }
+                        if !running && ui.small_button("Delete").on_hover_text("Deletes this search and its records").clicked() {
+                            delete = Some(s.id);
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(id) = open_search {
+            self.open_filter(Filter { search_id: Some(id), include_samples: true, ..Default::default() });
+        }
+        if let Some((id, done, params)) = resume {
+            self.start_run(Some((id, done)), params);
+        }
+        if let Some(id) = delete {
+            let _ = self.db.delete_search(id);
+            self.collect.searches_dirty = true;
+            self.data_changed();
+        }
+    }
+}

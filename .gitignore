@@ -1,0 +1,5 @@
+/target
+tests/fixtures/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

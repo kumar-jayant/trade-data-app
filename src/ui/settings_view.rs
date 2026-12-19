@@ -1,0 +1,152 @@
+use super::widgets::*;
+use super::App;
+use crate::db::Db;
+use crate::settings::{data_dir, db_path, Settings};
+use eframe::egui;
+
+#[derive(Default)]
+pub struct SettingsState {
+    pub keywords_text: String,
+    pub keywords_loaded: bool,
+}
+
+impl App {
+    pub fn show_settings(&mut self, ui: &mut egui::Ui) {
+        if !self.set.keywords_loaded {
+            self.set.keywords_loaded = true;
+            self.set.keywords_text = self.settings.keywords.join(", ");
+        }
+        heading(ui, "Settings");
+        ui.add_space(6.0);
+        let mut save = false;
+        let mut reapply = false;
+        let mut backup = false;
+        let mut restore = false;
+        egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
+            card(ui, "Sample / low-value rules", |ui| {
+                muted(ui, "Samples are kept in the database but left out of totals and charts unless you tick 'Include samples'.");
+                muted(ui, "A weight or amount only counts when the database really reported it (blank or 0 never makes a sample).");
+                egui::Grid::new("rules_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label("Amount below ($)");
+                    save |= ui.add(egui::DragValue::new(&mut self.settings.amount_threshold).range(0.0..=100000.0).speed(1.0)).changed();
+                    ui.end_row();
+                    ui.label("Weight below (kg)");
+                    save |= ui.add(egui::DragValue::new(&mut self.settings.weight_threshold).range(0.0..=100000.0).speed(0.5)).changed();
+                    ui.end_row();
+                    ui.label("Text clues");
+                    if ui.add(egui::TextEdit::singleline(&mut self.set.keywords_text).hint_text("SAMPLE, DHL, COURIER, FEDEX").desired_width(320.0)).changed() {
+                        self.settings.keywords = self.set.keywords_text.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                        save = true;
+                    }
+                    ui.end_row();
+                });
+                if ui.button("Apply these rules to all saved records").clicked() {
+                    reapply = true;
+                }
+            });
+            ui.add_space(8.0);
+            card(ui, "Collecting", |ui| {
+                egui::Grid::new("collect_settings").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label("Pause between pages (s)");
+                    ui.horizontal(|ui| {
+                        save |= ui.add(egui::DragValue::new(&mut self.settings.min_delay_s).range(0.5..=60.0).speed(0.1)).changed();
+                        ui.label("to");
+                        save |= ui.add(egui::DragValue::new(&mut self.settings.max_delay_s).range(0.5..=120.0).speed(0.1)).changed();
+                    });
+                    ui.end_row();
+                    ui.label("Max pages per search (0 = all)");
+                    save |= ui.add(egui::DragValue::new(&mut self.settings.max_pages).range(0..=10000)).changed();
+                    ui.end_row();
+                    ui.label("Website search page");
+                    save |= ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).desired_width(420.0)).changed();
+                    ui.end_row();
+                    ui.label("Chrome/Chromium path");
+                    save |= ui
+                        .add(egui::TextEdit::singleline(&mut self.settings.chromium_path).hint_text("empty = the app downloads its own Chromium").desired_width(420.0))
+                        .changed();
+                    ui.end_row();
+                });
+                muted(ui, "If the website changes its form, put an edited copy of fill.js in the data folder; it replaces the built-in one.");
+            });
+            ui.add_space(8.0);
+            card(ui, "Backup and restore", |ui| {
+                muted(ui, &format!("Database: {}", db_path().display()));
+                ui.horizontal(|ui| {
+                    if ui.button("Back up now...").clicked() {
+                        backup = true;
+                    }
+                    if ui.button("Restore from backup...").clicked() {
+                        restore = true;
+                    }
+                    if ui.button("Open data folder").clicked() {
+                        let dir = data_dir();
+                        let _ = if cfg!(windows) {
+                            std::process::Command::new("explorer").arg(dir).spawn()
+                        } else if cfg!(target_os = "macos") {
+                            std::process::Command::new("open").arg(dir).spawn()
+                        } else {
+                            std::process::Command::new("xdg-open").arg(dir).spawn()
+                        };
+                    }
+                });
+                muted(ui, "Restoring replaces the current database with the backup file.");
+            });
+        });
+
+        if save {
+            if self.settings.max_delay_s < self.settings.min_delay_s {
+                self.settings.max_delay_s = self.settings.min_delay_s;
+            }
+            self.settings.save();
+        }
+        if reapply {
+            let s: Settings = self.settings.clone();
+            match self.db.reapply_sample_rules(&s) {
+                Ok(n) => {
+                    self.toast(format!("Rules applied: {} records changed", int(n as i64)));
+                    self.data_changed();
+                }
+                Err(e) => self.toast(format!("Failed: {e}")),
+            }
+        }
+        if backup {
+            let name = format!("trade_data_backup_{}.sqlite", chrono::Local::now().format("%Y%m%d_%H%M"));
+            if let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() {
+                match self.db.backup_to(&path) {
+                    Ok(_) => self.toast("Backup saved"),
+                    Err(e) => self.toast(format!("Backup failed: {e}")),
+                }
+            }
+        }
+        if restore {
+            if let Some(path) = rfd::FileDialog::new().add_filter("SQLite", &["sqlite", "db"]).pick_file() {
+                match self.restore_from(&path) {
+                    Ok(_) => {
+                        self.toast("Backup restored");
+                        self.data_changed();
+                    }
+                    Err(e) => self.toast(format!("Restore failed: {e}")),
+                }
+            }
+        }
+    }
+
+    fn restore_from(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        // make sure it opens as a valid database first
+        {
+            let test = Db::open(path)?;
+            test.overview()?;
+        }
+        let target = db_path();
+        let tmp = Db::open_memory()?;
+        let old = std::mem::replace(&mut self.db, tmp);
+        drop(old);
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", target.display(), ext));
+        }
+        let res = std::fs::copy(path, &target);
+        self.db = Db::open(&target)?;
+        res?;
+        Ok(())
+    }
+}
