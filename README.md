@@ -70,5 +70,6 @@ built-in pauses, and without trying to bypass captchas.
 - **Opportunities:** importers ranked 0-100 (relevance 30, activity 25, recency 20, volume 15, supplier opportunity 10) with a one-line reason, plus a price panel (median, quartiles, confidence). The score is a sorting aid, not a probability.
 - **CRM:** "+" on a buyer adds a lead. 12 statuses, quick actions (called, emailed, reply, quotation, meeting), follow-ups, a Today box, a timeline and a buyer-intelligence panel (suppliers, price vs market median, ports).
 - **People and email:** contact persons per company; "Compose email" opens a pre-filled mail in your default mail app (you press Send there; the app logs it and sets a 3-day follow-up).
-- **Not yet:** country/product price panels, step-based home page, "confirm all" for fuzzy merges.
+- **Home:** four step buttons (Collect, Clean up, Explore, Leads). **Merge:** "Confirm all" merges every suggested pair after one extra confirmation; each merge can be undone.
+- **Not yet:** country and product price panels, template editor.
 - Prices are observed customs unit values, not supplier quotations. All figures cover only the records you collected.

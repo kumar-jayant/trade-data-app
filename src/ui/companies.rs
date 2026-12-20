@@ -395,7 +395,8 @@ impl App {
         muted(ui, "Two spellings of one company? Merge them into one profile. Every original spelling stays as an alias and a merge can be undone.");
         ui.add_space(6.0);
 
-        let mut do_merge: Option<(i64, i64)> = None;
+        let mut merge_all = false;
+    let mut do_merge: Option<(i64, i64)> = None;
         let mut dismiss: Option<(i64, i64)> = None;
         let mut undo: Option<i64> = None;
         let mut open: Option<i64> = None;
@@ -448,6 +449,24 @@ impl App {
                 match &self.merges.suggestions {
                     Some(list) if list.is_empty() => muted(ui, "No suggestions right now."),
                     Some(list) => {
+                        let cid = egui::Id::new("confirm_all_merge");
+                        let asking = ui.ctx().memory(|m| m.data.get_temp::<bool>(cid)).unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            if !asking {
+                                if ui.button(format!("Confirm all ({})", list.len())).clicked() {
+                                    ui.ctx().memory_mut(|m| m.data.insert_temp(cid, true));
+                                }
+                            } else {
+                                ui.label(format!("Merge all {} pairs? Each merge can be undone in the history below.", list.len()));
+                                if ui.button("Yes, merge all").clicked() {
+                                    merge_all = true;
+                                    ui.ctx().memory_mut(|m| m.data.insert_temp(cid, false));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    ui.ctx().memory_mut(|m| m.data.insert_temp(cid, false));
+                                }
+                            }
+                        });
                         for s in list {
                             ui.group(|ui| {
                                 ui.horizontal(|ui| {
@@ -495,6 +514,14 @@ impl App {
             });
         });
 
+        if merge_all {
+            let pairs: Vec<(i64, i64)> = self.merges.suggestions.as_ref().map(|l| l.iter().map(|s| (s.b, s.a)).collect()).unwrap_or_default();
+            let mut ok = 0;
+            for (from, to) in pairs { if self.db.merge_companies(from, to).is_ok() { ok += 1; } }
+            self.toast(format!("{ok} pairs merged"));
+            self.merges.dirty = true;
+            self.data_changed();
+        }
         if let Some((from, to)) = do_merge {
             match self.db.merge_companies(from, to) {
                 Ok(_) => {

@@ -1,4 +1,5 @@
 use super::jobs::{self, Job};
+use egui_phosphor::regular as ic;
 use super::widgets::*;
 use super::{theme::*, App, Page};
 use crate::db::*;
@@ -55,6 +56,22 @@ impl App {
             self.dash.job = Some(jobs::spawn(&self.ctx, move |db| load(db, inc)));
         }
 
+        let mut go = None;
+        card(ui, "What do you want to do?", |ui| {
+            ui.horizontal(|ui| {
+                for (n, icon, label, desc, page) in [
+                    ("1", ic::CLOUD_ARROW_DOWN, "Collect", "Get new shipments", Page::Collect),
+                    ("2", ic::BROOM, "Clean up", "Tidy names, units, prices", Page::Cleanup),
+                    ("3", ic::TARGET, "Explore", "Ranked buyers and prices", Page::Opps),
+                    ("4", ic::HANDSHAKE, "Leads", "Follow up in the CRM", Page::Crm),
+                ] {
+                    let r = ui.add(egui::Button::new(RichText::new(format!("{icon}  {n}. {label}\n{desc}")).size(17.0)).min_size(egui::vec2(210.0, 70.0)));
+                    if r.clicked() { go = Some(page); }
+                }
+            });
+        });
+        if let Some(p) = go { self.page = p; }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             heading(ui, "Dashboard");
             if ui.button("Refresh").clicked() {
