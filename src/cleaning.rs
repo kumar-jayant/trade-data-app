@@ -35,6 +35,28 @@ pub fn parse_num(s: &str) -> (f64, bool) {
     }
 }
 
+/// Quantity text like "1,014PACKAGES" or "244 CARTONS": the leading number counts, the unit text is ignored.
+pub fn parse_qty(s: &str) -> (f64, bool) {
+    let num: String = s
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
+        .filter(|c| *c != ',')
+        .collect();
+    match num.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => (v, true),
+        _ => (0.0, false),
+    }
+}
+
+/// HS code written inside the product text, e.g. "... H.S.CODE: 8437.80.00 ...".
+pub fn hs_from_text(t: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)H\.?\s?S\.?\s*(?:CODES?)?\s*[:#-]?\s*(\d{4}[\d\.]{0,10})").unwrap());
+    let digits: String = re.captures(t)?.get(1)?.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 4 { Some(digits) } else { None }
+}
+
 /// Bit flags describing which values were really reported.
 pub const REP_QTY: i64 = 1;
 pub const REP_GROSS: i64 = 2;
@@ -105,6 +127,8 @@ pub struct Parsed {
     pub rep_mask: i64,
     pub completeness: String,
     pub auto_sample: bool,
+    /// Small shipment (low weight). Only a tag, never a sample by itself.
+    pub small: bool,
     pub sample_reason: String,
     pub raw_json: String,
 }
@@ -127,12 +151,17 @@ pub fn parse_row(
     kw: &KeywordMatcher,
 ) -> Parsed {
     let get = |n: &str| lookup(headers, cells, n);
-    let (qty, q_rep) = parse_num(get("Qty."));
+    let (qty, q_rep) = parse_qty(get("Qty."));
     let (gross, g_rep) = parse_num(get("Gross Weight"));
     let (net, n_rep) = parse_num(get("Net Weight"));
     let (amount, a_rep) = parse_num(get("Amount($)"));
     let (site_price, _) = parse_num(get("Unit Price($) by Qty."));
-    let hs = clean_text(get("HS Code"));
+    let mut hs = clean_text(get("HS Code"));
+    if hs == NA {
+        if let Some(h) = hs_from_text(get("Detailed")) {
+            hs = h;
+        }
+    }
 
     let mut mask = 0;
     if q_rep {
@@ -194,9 +223,7 @@ pub fn parse_row(
     if a_rep && amount < settings.amount_threshold {
         reasons.push(format!("amount ${:.2} < ${:.0}", amount, settings.amount_threshold));
     }
-    if weight_for_price > 0.0 && weight_for_price < settings.weight_threshold {
-        reasons.push(format!("weight {:.2} kg < {:.0} kg", weight_for_price, settings.weight_threshold));
-    }
+    p.small = weight_for_price > 0.0 && weight_for_price < settings.weight_threshold;
     for (label, text) in [("exporter", &p.exporter), ("importer", &p.importer), ("detail", &p.detail)] {
         if let Some(word) = kw.find(text) {
             reasons.push(format!("{label} text '{word}'"));
@@ -281,7 +308,7 @@ mod tests {
         let kw = KeywordMatcher::new(&s.keywords);
         let headers = h(&["Exporter", "Importer", "Detailed", "Gross Weight", "Amount($)"]);
         let p = parse_row(&headers, &h(&["A CO", "B CO", "TEXTILES", "1.0", "900"]), "Import", &s, &kw);
-        assert!(p.auto_sample && p.sample_reason.contains("weight"));
+        assert!(p.small && !p.auto_sample, "low weight alone is only a small shipment");
         let p = parse_row(&headers, &h(&["A CO", "B CO", "TEXTILES", "100", "5"]), "Import", &s, &kw);
         assert!(p.auto_sample && p.sample_reason.contains("amount"));
         let p = parse_row(&headers, &h(&["DHL EXPRESS", "B CO", "TEXTILES", "100", "900"]), "Import", &s, &kw);
@@ -302,6 +329,15 @@ mod tests {
         assert_eq!(p.price_kg, 5.0);
         let p = parse_row(&headers, &h(&["0", "200", "1000", "0.00"]), "Import", &s, &kw);
         assert_eq!(p.unit_price, 0.0);
+    }
+
+    #[test]
+    fn qty_and_hs_text() {
+        assert_eq!(parse_qty("1,014PACKAGES"), (1014.0, true));
+        assert_eq!(parse_qty("1BULK"), (1.0, true));
+        assert_eq!(parse_qty("0"), (0.0, false));
+        assert_eq!(hs_from_text("1) COMBINE MILL HS CODE: 8437.80.00 QTY: 1").as_deref(), Some("84378000"));
+        assert_eq!(hs_from_text("NO CODE HERE"), None);
     }
 
     #[test]

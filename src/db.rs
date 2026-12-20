@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS searches(
 );
 CREATE TABLE IF NOT EXISTS companies(
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, norm TEXT NOT NULL, merged_into INTEGER,
-    starred INTEGER DEFAULT 0, tags TEXT DEFAULT '', notes TEXT DEFAULT '', created_at TEXT
+    starred INTEGER DEFAULT 0, tags TEXT DEFAULT '', notes TEXT DEFAULT '', created_at TEXT,
+    is_forwarder INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_co_norm ON companies(norm);
 CREATE TABLE IF NOT EXISTS aliases(alias TEXT PRIMARY KEY, company_id INTEGER NOT NULL);
@@ -64,7 +65,8 @@ CREATE TABLE IF NOT EXISTS records(
     sample_reason TEXT DEFAULT '',
     exporter_co INTEGER DEFAULT 0, importer_co INTEGER DEFAULT 0,
     starred INTEGER DEFAULT 0, note TEXT DEFAULT '', tags TEXT DEFAULT '',
-    raw_json TEXT
+    raw_json TEXT,
+    is_small INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_rec_search ON records(search_id, page_no);
 CREATE INDEX IF NOT EXISTS idx_rec_date ON records(trade_date);
@@ -170,6 +172,8 @@ pub struct Filter {
     pub importer_co: Option<i64>,
     pub complete_only: bool,
     pub include_samples: bool,
+    /// Show records hidden as irrelevant or duplicate.
+    pub show_hidden: bool,
     pub starred_only: bool,
     pub tag: String,
 }
@@ -265,6 +269,9 @@ impl Filter {
         if !self.include_samples {
             b.add("r.is_sample = 0", vec![]);
         }
+        if !self.show_hidden {
+            b.add("r.hidden = 0", vec![]);
+        }
         if self.starred_only {
             b.add("r.starred = 1", vec![]);
         }
@@ -302,6 +309,15 @@ pub struct Contact {
     pub id: i64,
     pub kind: String,
     pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Lead {
+    pub id: i64,
+    pub name: String,
+    pub forwarder: bool,
+    pub shipments: i64,
+    pub contacts: String,
 }
 
 #[derive(Debug, Clone)]
@@ -425,7 +441,21 @@ impl Db {
              PRAGMA cache_size=-65536; PRAGMA busy_timeout=10000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn);
         Ok(Db { conn })
+    }
+
+    /// Adds columns that older (V1) databases do not have yet.
+    fn migrate(conn: &Connection) {
+        for sql in [
+            "ALTER TABLE records ADD COLUMN is_small INTEGER DEFAULT 0",
+            "ALTER TABLE records ADD COLUMN hidden INTEGER DEFAULT 0",
+            "ALTER TABLE companies ADD COLUMN is_forwarder INTEGER DEFAULT 0",
+        ] {
+            let _ = conn.execute(sql, []);
+        }
+        // a run that never finished (app closed) must not stay "running" forever
+        let _ = conn.execute("UPDATE searches SET status='interrupted' WHERE status='running'", []);
     }
 
     pub fn open_memory() -> Result<Db> {
@@ -541,8 +571,8 @@ impl Db {
                 "INSERT INTO records(search_id, page_no, trade_date, trade_type, hs_code, exporter, importer, detail, \
                  qty, gross_weight, net_weight, amount, unit_price, price_kg, exporter_country, importer_country, \
                  local_port, foreign_port, transaction_mode, db_name, rep_mask, completeness, auto_sample, is_sample, \
-                 sample_reason, exporter_co, importer_co, raw_json) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?23,?24,?25,?26,?27)",
+                 sample_reason, exporter_co, importer_co, raw_json, is_small) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?23,?24,?25,?26,?27,?28)",
             )?;
             for cells in rows {
                 let p = cleaning::parse_row(headers, cells, trade_type, settings, &kw);
@@ -576,6 +606,7 @@ impl Db {
                     exco,
                     imco,
                     p.raw_json,
+                    p.small as i64,
                 ])?;
                 n += 1;
             }
@@ -596,7 +627,7 @@ impl Db {
                  FROM records",
             )?;
             let mut upd = tx.prepare(
-                "UPDATE records SET auto_sample=?2, is_sample=?3, sample_reason=?4 WHERE id=?1",
+                "UPDATE records SET auto_sample=?2, is_sample=?3, sample_reason=?4, is_small=?5 WHERE id=?1",
             )?;
             let mut rows = sel.query([])?;
             while let Some(r) = rows.next()? {
@@ -612,9 +643,7 @@ impl Db {
                     reasons.push(format!("amount ${:.2} < ${:.0}", amount, settings.amount_threshold));
                 }
                 let w = if mask & cleaning::REP_GROSS != 0 { gross } else { net };
-                if w > 0.0 && w < settings.weight_threshold {
-                    reasons.push(format!("weight {:.2} kg < {:.0} kg", w, settings.weight_threshold));
-                }
+                let small = w > 0.0 && w < settings.weight_threshold;
                 for (label, col) in [("exporter", 4), ("importer", 5), ("detail", 6)] {
                     let text: String = r.get(col)?;
                     if let Some(word) = kw.find(&text) {
@@ -627,7 +656,7 @@ impl Db {
                 if effective as i64 != old {
                     changed += 1;
                 }
-                upd.execute(params![id, auto as i64, effective as i64, reasons.join("; ")])?;
+                upd.execute(params![id, auto as i64, effective as i64, reasons.join("; "), small as i64])?;
             }
         }
         tx.commit()?;
@@ -1140,6 +1169,119 @@ impl Db {
             .query_map(params_from_iter(vals.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(find_outliers(&rows, limit))
+    }
+
+    // ---------------------------------------------------------- clean-up (V2)
+
+    /// Merges companies whose names are identical after ignoring case, spacing and punctuation.
+    pub fn auto_merge_exact(&self) -> Result<usize> {
+        let mut st = self.conn.prepare("SELECT id, name FROM companies WHERE merged_into IS NULL ORDER BY id")?;
+        let all: Vec<(i64, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
+        for (id, name) in all {
+            let key: String = name.to_uppercase().chars().filter(|c| c.is_alphanumeric()).collect();
+            if !key.is_empty() {
+                groups.entry(key).or_default().push(id);
+            }
+        }
+        let mut n = 0;
+        for ids in groups.values().filter(|v| v.len() > 1) {
+            for other in &ids[1..] {
+                self.merge_companies(*other, ids[0])?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Hides the later copy of a shipment that appears in two different databases.
+    pub fn mark_duplicates(&self) -> Result<usize> {
+        self.conn.execute("UPDATE records SET hidden=0 WHERE hidden=2", [])?;
+        Ok(self.conn.execute(
+            "UPDATE records SET hidden=2 WHERE hidden=0 AND EXISTS (SELECT 1 FROM records o WHERE o.id<records.id \
+             AND o.trade_date=records.trade_date AND o.exporter=records.exporter AND o.importer=records.importer \
+             AND o.detail=records.detail AND o.amount=records.amount AND o.gross_weight=records.gross_weight \
+             AND o.db_name<>records.db_name)",
+            [],
+        )?)
+    }
+
+    /// Hides records whose product, exporter or importer text contains an excluded word.
+    pub fn apply_exclusions(&self, words: &[String]) -> Result<usize> {
+        self.conn.execute("UPDATE records SET hidden=0 WHERE hidden=1", [])?;
+        let mut n = 0;
+        for w in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+            n += self.conn.execute(
+                "UPDATE records SET hidden=1 WHERE hidden=0 AND (detail LIKE ?1 ESCAPE '\\' OR exporter LIKE ?1 ESCAPE '\\' OR importer LIKE ?1 ESCAPE '\\')",
+                [like(w)],
+            )?;
+        }
+        Ok(n)
+    }
+
+    /// Copies emails, phones and addresses found in the raw columns into company contacts,
+    /// and tags freight forwarders / couriers by name. Returns (contacts added, forwarders).
+    pub fn extract_contacts_and_forwarders(&self) -> Result<(usize, usize)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut added = 0;
+        {
+            let mut sel = tx.prepare("SELECT exporter_co, importer_co, raw_json FROM records WHERE raw_json LIKE '%@%' OR raw_json LIKE '%Tel.%'")?;
+            let mut ins = tx.prepare(
+                "INSERT INTO contacts(company_id, kind, value) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM contacts WHERE company_id=?1 AND value=?3)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let (ex, im): (i64, i64) = (r.get(0)?, r.get(1)?);
+                let v: serde_json::Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
+                let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                for (co, fields) in [
+                    (ex, [("email", "Exporter Email"), ("phone", "Exporter Tel."), ("address", "Exporter Address")]),
+                    (im, [("email", "lmporter Mailbox"), ("phone", "lmporter Tel."), ("address", "Importer Address")]),
+                ] {
+                    if co == 0 {
+                        continue;
+                    }
+                    for (kind, key) in fields {
+                        let val = get(key);
+                        if val.len() > 3 && val != "N/A" {
+                            added += ins.execute(params![co, kind, val])?;
+                        }
+                    }
+                }
+            }
+        }
+        let words = ["LOGISTIC", "FREIGHT", "FORWARD", "SHIPPING", "CARGO", "TRANSITARIO", "EXPRESS", "COURIER", "TRANSPORT", "LINES"];
+        let mut flagged = 0;
+        {
+            let mut st = tx.prepare("SELECT id, name FROM companies WHERE merged_into IS NULL")?;
+            let list: Vec<(i64, String)> =
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, name) in list {
+                let up = name.to_uppercase();
+                let f = words.iter().any(|w| up.contains(w)) as i64;
+                flagged += f as usize;
+                tx.execute("UPDATE companies SET is_forwarder=?2 WHERE id=?1", params![id, f])?;
+            }
+        }
+        tx.commit()?;
+        Ok((added, flagged))
+    }
+
+    pub fn list_leads(&self, with_forwarders: bool, limit: i64) -> Result<Vec<Lead>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.id, c.name, c.is_forwarder, \
+             (SELECT COUNT(*) FROM records r WHERE (r.exporter_co=c.id OR r.importer_co=c.id) AND r.hidden=0 AND r.is_sample=0) AS n, \
+             (SELECT group_concat(kind||': '||value, '  |  ') FROM contacts k WHERE k.company_id=c.id) \
+             FROM companies c WHERE c.merged_into IS NULL AND EXISTS (SELECT 1 FROM contacts k WHERE k.company_id=c.id) \
+             AND (?1 OR c.is_forwarder=0) ORDER BY n DESC LIMIT ?2",
+        )?;
+        let v = st
+            .query_map(params![with_forwarders, limit], |r| {
+                Ok(Lead { id: r.get(0)?, name: r.get(1)?, forwarder: r.get::<_, i64>(2)? != 0, shipments: r.get(3)?, contacts: r.get(4)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
     }
 
     // ---------------------------------------------------------- backup

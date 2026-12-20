@@ -26,17 +26,23 @@ pub struct Analysis {
     pub outliers: Vec<Outlier>,
     pub recent: Vec<RecordRow>,
     pub per_kg: bool,
+    /// No values reported: rankings use weight instead of value.
+    pub by_weight: bool,
 }
 
 pub fn compute(db: &Db, f: &Filter, per_kg: bool) -> Result<Analysis> {
+    let totals = db.totals(f)?;
+    let by_weight = totals.amount <= 0.0 && totals.weight > 0.0;
+    let metric = if by_weight { Metric::Weight } else { Metric::Amount };
     Ok(Analysis {
-        totals: db.totals(f)?,
-        top_exp: db.top(f, Dim::Exporter, Metric::Amount, 10)?,
-        top_imp: db.top(f, Dim::Importer, Metric::Amount, 10)?,
-        top_exp_cty: db.top(f, Dim::ExporterCountry, Metric::Amount, 10)?,
-        top_imp_cty: db.top(f, Dim::ImporterCountry, Metric::Amount, 10)?,
-        top_hs: db.top(f, Dim::Hs, Metric::Amount, 10)?,
-        top_prod: db.top(f, Dim::Product, Metric::Amount, 10)?,
+        by_weight,
+        totals,
+        top_exp: db.top(f, Dim::Exporter, metric, 10)?,
+        top_imp: db.top(f, Dim::Importer, metric, 10)?,
+        top_exp_cty: db.top(f, Dim::ExporterCountry, metric, 10)?,
+        top_imp_cty: db.top(f, Dim::ImporterCountry, metric, 10)?,
+        top_hs: db.top(f, Dim::Hs, metric, 10)?,
+        top_prod: db.top(f, Dim::Product, metric, 10)?,
         monthly: db.monthly(f)?,
         flow: db.country_flow(f, 12)?,
         price_month: db.price_by(f, PriceGroup::Month, per_kg, 60)?,
@@ -56,8 +62,9 @@ pub fn compute_company(db: &Db, id: i64, include_samples: bool, per_kg: bool) ->
     let mut a = compute(db, &f, per_kg)?;
     let as_importer = Filter { importer_co: Some(id), include_samples, ..Default::default() };
     let as_exporter = Filter { exporter_co: Some(id), include_samples, ..Default::default() };
-    a.top_exp = db.top(&as_importer, Dim::Exporter, Metric::Amount, 10)?; // suppliers
-    a.top_imp = db.top(&as_exporter, Dim::Importer, Metric::Amount, 10)?; // customers
+    let metric = if a.by_weight { Metric::Weight } else { Metric::Amount };
+    a.top_exp = db.top(&as_importer, Dim::Exporter, metric, 10)?; // suppliers
+    a.top_imp = db.top(&as_exporter, Dim::Importer, metric, 10)?; // customers
     Ok(a)
 }
 
@@ -73,6 +80,7 @@ pub struct ShowLabels {
 /// Renders an analysis. Returns a record id if the user clicked one.
 pub fn show(ui: &mut egui::Ui, a: &Analysis, salt: &str, compact: bool, labels: ShowLabels) -> Option<i64> {
     let mut open = None;
+    let mf = if a.by_weight { Fmt::Weight } else { Fmt::Money };
     let t = &a.totals;
     ui.horizontal_wrapped(|ui| {
         tile(ui, "Shipments", &int(t.records));
@@ -85,43 +93,43 @@ pub fn show(ui: &mut egui::Ui, a: &Analysis, salt: &str, compact: bool, labels: 
 
     ui.columns(2, |c| {
         card(&mut c[0], labels.exp, |ui| {
-            bar_list(ui, &a.top_exp, Fmt::Money);
+            bar_list(ui, &a.top_exp, mf);
         });
         card(&mut c[1], labels.imp, |ui| {
-            bar_list(ui, &a.top_imp, Fmt::Money);
+            bar_list(ui, &a.top_imp, mf);
         });
     });
     ui.add_space(8.0);
     ui.columns(2, |c| {
         card(&mut c[0], "Exporter countries", |ui| {
-            bar_list(ui, &a.top_exp_cty, Fmt::Money);
+            bar_list(ui, &a.top_exp_cty, mf);
         });
         card(&mut c[1], "Importer countries", |ui| {
-            bar_list(ui, &a.top_imp_cty, Fmt::Money);
+            bar_list(ui, &a.top_imp_cty, mf);
         });
     });
     ui.add_space(8.0);
     ui.columns(2, |c| {
         card(&mut c[0], "HS codes", |ui| {
-            bar_list(ui, &a.top_hs, Fmt::Money);
+            bar_list(ui, &a.top_hs, mf);
         });
         card(&mut c[1], "Products (individual listings, by description)", |ui| {
-            bar_list(ui, &a.top_prod, Fmt::Money);
+            bar_list(ui, &a.top_prod, mf);
         });
     });
     ui.add_space(8.0);
-    card(ui, "Monthly value", |ui| {
-        let pts: Vec<(String, f64)> = a.monthly.iter().map(|m| (m.0.clone(), m.1)).collect();
-        line_chart(ui, &format!("{salt}_monthly"), &pts, Fmt::Money, 170.0);
+    card(ui, if a.by_weight { "Monthly weight (no values reported)" } else { "Monthly value" }, |ui| {
+        let pts: Vec<(String, f64)> = a.monthly.iter().map(|m| (m.0.clone(), if a.by_weight { m.3 } else { m.1 })).collect();
+        line_chart(ui, &format!("{salt}_monthly"), &pts, mf, 170.0);
     });
     if compact {
         return None;
     }
     ui.add_space(8.0);
-    card(ui, "Country to country flow (value)", |ui| {
+    card(ui, "Country to country flow", |ui| {
         let items: Vec<(String, f64)> =
             a.flow.iter().map(|f| (format!("{}  >  {}  ({} shipments)", f.0, f.1, int(f.3)), f.2)).collect();
-        bar_list(ui, &items, Fmt::Money);
+        bar_list(ui, &items, mf);
     });
 
     let unit = if a.per_kg { "per kg" } else { "per unit (qty)" };

@@ -23,6 +23,14 @@ impl App {
         let mut backup = false;
         let mut restore = false;
         egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
+            card(ui, "Appearance", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Interface size");
+                    save |= ui.add(egui::DragValue::new(&mut self.settings.zoom).range(0.8..=1.8).speed(0.01).fixed_decimals(2)).changed();
+                    muted(ui, "1.00 = normal, 1.10 = default. Make it larger if text or buttons feel small.");
+                });
+            });
+            ui.add_space(8.0);
             card(ui, "Sample / low-value rules", |ui| {
                 muted(ui, "Samples are kept in the database but left out of totals and charts unless you tick 'Include samples'.");
                 muted(ui, "A weight or amount only counts when the database really reported it (blank or 0 never makes a sample).");
@@ -30,7 +38,7 @@ impl App {
                     ui.label("Amount below ($)");
                     save |= ui.add(egui::DragValue::new(&mut self.settings.amount_threshold).range(0.0..=100000.0).speed(1.0)).changed();
                     ui.end_row();
-                    ui.label("Weight below (kg)");
+                    ui.label("Small shipment: weight below (kg)");
                     save |= ui.add(egui::DragValue::new(&mut self.settings.weight_threshold).range(0.0..=100000.0).speed(0.5)).changed();
                     ui.end_row();
                     ui.label("Text clues");

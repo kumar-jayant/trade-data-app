@@ -83,7 +83,7 @@ pub fn tile(ui: &mut egui::Ui, label: &str, value: &str) {
 }
 
 pub fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(20.0).strong());
+    ui.label(RichText::new(text).size(26.0).strong());
 }
 
 pub fn muted(ui: &mut egui::Ui, text: &str) {
@@ -326,4 +326,58 @@ pub fn records_table(
             });
     });
     (clicked, sort_changed)
+}
+
+/// The one prominent button of a screen: lifts, gains a shadow and darkens on hover.
+pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(15.5), egui::Color32::WHITE);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(40.0, 22.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.15);
+    if ui.is_rect_visible(rect) {
+        let r = rect.translate(vec2(0.0, -2.0 * t));
+        let hot = egui::Color32::from_rgb(40, 84, 114);
+        let fill = if enabled { ACCENT.lerp_to_gamma(hot, t) } else { egui::Color32::from_rgb(190, 198, 206) };
+        if enabled {
+            ui.painter().rect_filled(r.translate(vec2(0.0, 3.0 + 2.0 * t)).expand(t), 9.0, egui::Color32::from_black_alpha((16.0 + 34.0 * t) as u8));
+        }
+        ui.painter().rect_filled(r, 9.0, fill);
+        ui.painter().galley(r.center() - galley.size() / 2.0, galley, egui::Color32::WHITE);
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Left-nav row with an icon.
+pub fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8.0, ACCENT_SOFT);
+        p.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(3.0, 22.0)), 2.0, ACCENT);
+    } else if t > 0.0 {
+        p.rect_filled(rect, 8.0, egui::Color32::from_rgb(240, 243, 246).gamma_multiply(t));
+    }
+    let col = if selected { ACCENT } else { TEXT };
+    p.text(pos2(rect.left() + 18.0, rect.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), col);
+    p.text(pos2(rect.left() + 46.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.0), col);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// A foldable group: the answer to "keep the screen calm, hide what is rarely needed".
+pub fn accordion<R>(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui) -> R) {
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::CollapsingHeader::new(RichText::new(title).strong().size(15.0)).default_open(open).show(ui, |ui| {
+            ui.add_space(4.0);
+            add(ui);
+            ui.add_space(4.0);
+        });
+    });
 }

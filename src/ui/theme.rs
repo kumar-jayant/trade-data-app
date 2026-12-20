@@ -45,8 +45,16 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_visuals(v);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.interact_size.y = 26.0;
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 7.0);
+    style.spacing.interact_size = egui::vec2(36.0, 32.0);
+    style.spacing.icon_width = 20.0;
+    style.spacing.icon_width_inner = 12.0;
+    style.spacing.indent = 18.0;
+    use egui::{FontId, TextStyle};
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
     ctx.set_style(style);
 }

@@ -24,6 +24,10 @@ pub struct Settings {
     pub include_samples: bool,
     /// Run Chromium without a window (only for automated tests).
     pub headless: bool,
+    /// Interface zoom (1.0 = normal).
+    pub zoom: f32,
+    /// Records whose product/exporter/importer text contains one of these are hidden as irrelevant.
+    pub exclude_words: Vec<String>,
 }
 
 impl Default for Settings {
@@ -39,6 +43,8 @@ impl Default for Settings {
             max_pages: 0,
             include_samples: false,
             headless: false,
+            zoom: 1.1,
+            exclude_words: vec![],
         }
     }
 }

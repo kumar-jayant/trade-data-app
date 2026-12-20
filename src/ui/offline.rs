@@ -153,7 +153,7 @@ impl App {
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     apply = true;
                 }
-                if ui.button("Search").clicked() {
+                if primary_button(ui, "Search").clicked() {
                     apply = true;
                 }
                 if ui.button("Clear").clicked() {
@@ -161,6 +161,7 @@ impl App {
                     apply = true;
                 }
             });
+            egui::CollapsingHeader::new(RichText::new("More filters").strong()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (label, field, w) in [
                     ("Exporter", &mut f.exporter, 130.0),
@@ -190,6 +191,7 @@ impl App {
                 ui.label("Tag");
                 ui.add(egui::TextEdit::singleline(&mut f.tag).desired_width(80.0));
                 ui.checkbox(&mut f.include_samples, "Include samples");
+                ui.checkbox(&mut f.show_hidden, "Show hidden (irrelevant / duplicate)");
                 ui.checkbox(&mut f.complete_only, "Complete records only");
                 ui.checkbox(&mut f.starred_only, "Starred only");
                 if let Some(s) = f.search_id {
@@ -198,6 +200,7 @@ impl App {
                         apply = true;
                     }
                 }
+            });
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.offline.save_name).hint_text("name this filter").desired_width(140.0));

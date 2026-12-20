@@ -114,8 +114,13 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut p.product).hint_text("several: separate with commas").desired_width(w));
                     ui.end_row();
                     ui.label("HS code");
-                    ui.add(egui::TextEdit::singleline(&mut p.hs_code).hint_text("4-12 digits, several separated by commas").desired_width(w));
+                    ui.add(egui::TextEdit::singleline(&mut p.hs_code).hint_text("digits only, several separated by commas").desired_width(w));
+                    p.hs_code.retain(|c| c.is_ascii_digit() || c == ',' || c == ' ');
                     ui.end_row();
+                });
+                egui::CollapsingHeader::new(RichText::new("More filters: importer, exporter, countries, dates").strong()).show(ui, |ui| {
+                egui::Grid::new("collect_grid2").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    let w = 360.0;
                     ui.label("Importer");
                     ui.add(egui::TextEdit::singleline(&mut p.importer).desired_width(w));
                     ui.end_row();
@@ -135,6 +140,7 @@ impl App {
                     });
                     ui.end_row();
                 });
+                });
             });
             ui.add_space(6.0);
             let p = &self.collect.params;
@@ -142,7 +148,7 @@ impl App {
                 .iter()
                 .all(|s| s.trim().is_empty());
             ui.horizontal(|ui| {
-                if ui.add_enabled(!running && has_term, egui::Button::new(RichText::new("Start collecting").color(egui::Color32::WHITE)).fill(ACCENT)).clicked() {
+                if ui.add_enabled_ui(!running && has_term, |ui| primary_button(ui, "Start collecting")).inner.clicked() {
                     start = true;
                 }
                 if !has_term {

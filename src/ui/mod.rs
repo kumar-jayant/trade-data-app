@@ -5,6 +5,7 @@ mod dashboard;
 pub mod jobs;
 mod offline;
 mod settings_view;
+mod tools;
 pub mod theme;
 pub mod widgets;
 
@@ -13,6 +14,7 @@ use crate::settings::{db_path, Settings};
 use eframe::egui::{self, RichText};
 use std::time::{Duration, Instant};
 use theme::*;
+use widgets::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -24,6 +26,8 @@ pub enum Page {
     Product,
     Country,
     Compare,
+    Cleanup,
+    Leads,
     Settings,
 }
 
@@ -42,11 +46,17 @@ pub struct App {
     pub country: analysis::CountryState,
     pub compare: analysis::CompareState,
     pub set: settings_view::SettingsState,
+    pub tools: tools::ToolsState,
+    pub palette_open: bool,
+    pub palette_q: String,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
         let db = Db::open(&db_path()).expect("could not open the database");
         let settings = Settings::load();
         // developer shortcut for screenshots / tests: TDA_PAGE=offline|companies|merges|product|country|compare|collect|settings
@@ -59,6 +69,8 @@ impl App {
             "country" => Page::Country,
             "compare" => Page::Compare,
             "settings" => Page::Settings,
+            "cleanup" => Page::Cleanup,
+            "leads" => Page::Leads,
             _ => Page::Dashboard,
         };
         let mut companies: companies::CompaniesState = Default::default();
@@ -85,6 +97,9 @@ impl App {
             country: Default::default(),
             compare: Default::default(),
             set: Default::default(),
+            tools: Default::default(),
+            palette_open: false,
+            palette_q: String::new(),
         }
     }
 
@@ -124,59 +139,180 @@ impl App {
     }
 }
 
+enum Pal {
+    Go(Page),
+    Record(i64),
+    Company(i64, String),
+    Search(String),
+}
+
+const NAV: &[(&str, &[(Page, &str, &str)])] = &[
+    ("COLLECT", &[(Page::Collect, regular::CLOUD_ARROW_DOWN, "Collect data")]),
+    (
+        "EXPLORE",
+        &[
+            (Page::Dashboard, regular::HOUSE, "Dashboard"),
+            (Page::Offline, regular::MAGNIFYING_GLASS, "Offline search"),
+            (Page::Product, regular::PACKAGE, "Product"),
+            (Page::Country, regular::GLOBE, "Country"),
+        ],
+    ),
+    (
+        "COMPANIES",
+        &[
+            (Page::Companies, regular::BUILDINGS, "Profiles"),
+            (Page::Merges, regular::GIT_MERGE, "Merge"),
+            (Page::Compare, regular::SCALES, "Compare"),
+            (Page::Leads, regular::ADDRESS_BOOK, "Leads"),
+        ],
+    ),
+    ("DATA & SYSTEM", &[(Page::Cleanup, regular::BROOM, "Clean up"), (Page::Settings, regular::GEAR, "Settings")]),
+];
+
+use egui_phosphor::regular;
+
+fn page_title(p: Page) -> &'static str {
+    NAV.iter().flat_map(|g| g.1.iter()).find(|i| i.0 == p).map(|i| i.2).unwrap_or("")
+}
+
+impl App {
+    fn palette(&mut self, ctx: &egui::Context) {
+        let q = self.palette_q.trim().to_string();
+        let mut items: Vec<(String, Pal)> = vec![];
+        for (_, g) in NAV {
+            for (p, icon, label) in g.iter() {
+                if q.is_empty() || label.to_lowercase().contains(&q.to_lowercase()) {
+                    items.push((format!("{icon}  Go to {label}"), Pal::Go(*p)));
+                }
+            }
+        }
+        if !q.is_empty() {
+            if let Some(id) = crate::db::parse_record_code(&q).filter(|_| q.to_uppercase().starts_with("TR-")) {
+                items.insert(0, (format!("{}  Open record {}", regular::HASH, record_code(id)), Pal::Record(id)));
+            }
+            for c in self.db.list_companies(&q, false, 5, 0).unwrap_or_default() {
+                items.push((format!("{}  Company: {}", regular::BUILDINGS, c.name), Pal::Company(c.id, c.name)));
+            }
+            items.push((format!("{}  Search saved data for \"{}\"", regular::MAGNIFYING_GLASS, q), Pal::Search(q.clone())));
+        }
+        let mut chosen: Option<usize> = None;
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("palette")
+            .title_bar(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+            .fixed_size([580.0, 0.0])
+            .frame(egui::Frame::popup(&ctx.style()).corner_radius(14).inner_margin(14).shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 2, color: egui::Color32::from_black_alpha(50) }))
+            .show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.palette_q).hint_text("Type a page, company, product word or TR-ID...").desired_width(f32::INFINITY).font(egui::FontId::proportional(18.0)));
+                r.request_focus();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !items.is_empty() {
+                    chosen = Some(0);
+                }
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    for (i, (label, _)) in items.iter().enumerate() {
+                        let resp = ui.add_sized([ui.available_width(), 34.0], egui::SelectableLabel::new(i == 0, label.as_str()));
+                        if resp.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Enter to open the first result   Esc to close").size(12.0).color(MUTED));
+            });
+        if let Some(i) = chosen {
+            match items.swap_remove(i).1 {
+                Pal::Go(p) => self.page = p,
+                Pal::Record(id) => self.open_record(id),
+                Pal::Company(id, _) => self.open_company(id),
+                Pal::Search(t) => self.open_filter(Filter { text: t, include_samples: self.settings.include_samples, ..Default::default() }),
+            }
+            close = true;
+        }
+        if close {
+            self.palette_open = false;
+            self.palette_q.clear();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_zoom_factor(self.settings.zoom.clamp(0.8, 1.8));
         self.poll_collect();
+        let k = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+        if ctx.input_mut(|i| i.consume_shortcut(&k)) {
+            self.palette_open = !self.palette_open;
+            self.palette_q.clear();
+        }
 
         egui::SidePanel::left("nav")
-            .exact_width(190.0)
-            .frame(egui::Frame::new().fill(PANEL).stroke(egui::Stroke::new(1.0_f32, BORDER)).inner_margin(12))
+            .exact_width(216.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).stroke(egui::Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12, 16)))
             .show(ctx, |ui| {
-                ui.label(RichText::new("Trade Data").size(18.0).strong().color(ACCENT));
-                ui.label(RichText::new("collect, clean, explore").size(11.0).color(MUTED));
+                ui.label(RichText::new("Trade Data").size(20.0).strong().color(ACCENT));
+                ui.label(RichText::new("collect, clean, explore").size(12.0).color(MUTED));
                 ui.add_space(14.0);
-                let items = [
-                    (Page::Dashboard, "Dashboard"),
-                    (Page::Collect, "Collect data"),
-                    (Page::Offline, "Offline search"),
-                    (Page::Companies, "Companies"),
-                    (Page::Merges, "Merge companies"),
-                    (Page::Product, "Product"),
-                    (Page::Country, "Country"),
-                    (Page::Compare, "Compare"),
-                    (Page::Settings, "Settings"),
-                ];
-                for (p, label) in items {
-                    let mut text = RichText::new(label);
-                    if self.page == p {
-                        text = text.strong().color(ACCENT);
+                egui::ScrollArea::vertical().id_salt("nav_scroll").show(ui, |ui| {
+                    for (group, items) in NAV {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(*group).size(11.5).strong().color(MUTED));
+                        ui.add_space(2.0);
+                        for (p, icon, label) in items.iter() {
+                            if nav_item(ui, icon, label, self.page == *p).clicked() {
+                                self.page = *p;
+                            }
+                        }
                     }
-                    if ui.add_sized([ui.available_width(), 28.0], egui::SelectableLabel::new(self.page == p, text)).clicked() {
-                        self.page = p;
+                    ui.add_space(18.0);
+                    if ui
+                        .checkbox(&mut self.settings.include_samples, "Count samples in totals")
+                        .on_hover_text("Samples are always kept; this only decides whether charts and totals count them.")
+                        .changed()
+                    {
+                        self.settings.save();
+                        self.data_changed();
                     }
-                }
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut self.settings.include_samples, "Include samples in totals and charts")
-                    .on_hover_text("Sample / low-value records are always kept; this only decides whether charts and totals count them.")
-                    .changed()
-                {
-                    self.settings.save();
-                    self.data_changed();
-                }
-                if self.collect.running() {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Collecting...").color(ACCENT));
+                    if self.collect.running() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Collecting...").color(ACCENT));
+                        });
+                    }
+                });
+            });
+
+        egui::TopBottomPanel::top("topbar")
+            .exact_height(54.0)
+            .frame(egui::Frame::new().fill(PANEL).stroke(egui::Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(18, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new(page_title(self.page)).size(17.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hint = if cfg!(target_os = "macos") { "Cmd K" } else { "Ctrl K" };
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(270.0, 34.0), egui::Sense::click());
+                        let t = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                        let p = ui.painter();
+                        p.rect_filled(rect, 9.0, egui::Color32::from_rgb(243, 245, 248).lerp_to_gamma(ACCENT_SOFT, t * 0.6));
+                        p.rect_stroke(rect, 9.0, egui::Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
+                        p.text(rect.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, format!("{}  Search or jump to...", regular::MAGNIFYING_GLASS), egui::FontId::proportional(14.0), MUTED);
+                        let kb = egui::Rect::from_center_size(rect.right_center() - egui::vec2(34.0, 0.0), egui::vec2(52.0, 22.0));
+                        p.rect_filled(kb, 6.0, PANEL);
+                        p.rect_stroke(kb, 6.0, egui::Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
+                        p.text(kb.center(), egui::Align2::CENTER_CENTER, hint, egui::FontId::proportional(12.0), MUTED);
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.palette_open = true;
+                            self.palette_q.clear();
+                        }
                     });
-                }
+                });
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(16))
+            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(24, 20)))
             .show(ctx, |ui| match self.page {
                 Page::Dashboard => self.show_dashboard(ui),
                 Page::Collect => self.show_collect(ui),
@@ -186,22 +322,22 @@ impl eframe::App for App {
                 Page::Product => self.show_product(ui),
                 Page::Country => self.show_country(ui),
                 Page::Compare => self.show_compare(ui),
+                Page::Cleanup => self.show_cleanup(ui),
+                Page::Leads => self.show_leads(ui),
                 Page::Settings => self.show_settings(ui),
             });
 
+        if self.palette_open {
+            self.palette(ctx);
+        }
+
         if let Some((msg, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(5) {
-                egui::Area::new("toast".into())
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
-                    .show(ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(TEXT)
-                            .corner_radius(8)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(msg).color(egui::Color32::WHITE));
-                            });
+                egui::Area::new("toast".into()).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0]).show(ctx, |ui| {
+                    egui::Frame::new().fill(TEXT).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                        ui.label(RichText::new(msg).color(egui::Color32::WHITE));
                     });
+                });
                 ctx.request_repaint_after(Duration::from_millis(500));
             } else {
                 self.toast = None;

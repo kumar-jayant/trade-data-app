@@ -66,32 +66,6 @@ impl App {
         });
         ui.add_space(6.0);
 
-        // quick search
-        let mut go = false;
-        card(ui, "", |ui| {
-            ui.horizontal(|ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.dash.quick)
-                        .hint_text("Search everything: company, product, HS code, country - or an ID like TR-000123")
-                        .desired_width(ui.available_width() - 90.0),
-                );
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    go = true;
-                }
-                if ui.button("Search").clicked() {
-                    go = true;
-                }
-            });
-        });
-        if go {
-            let t = self.dash.quick.trim().to_string();
-            if let Some(id) = parse_record_code(&t).filter(|_| t.to_uppercase().starts_with("TR-")) {
-                self.open_record(id);
-            } else {
-                self.open_filter(Filter { text: t, include_samples: self.settings.include_samples, ..Default::default() });
-            }
-            return;
-        }
         if let Some(e) = &self.dash.err {
             ui.colored_label(WARN, e);
         }
