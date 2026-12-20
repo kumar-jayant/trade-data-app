@@ -381,3 +381,17 @@ pub fn accordion<R>(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce
         });
     });
 }
+
+/// Subtle icon-only button; hovering shows a clear label and a one-line description.
+pub fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, desc: &str, enabled: bool) -> egui::Response {
+    let b = egui::Button::new(egui::RichText::new(icon).size(22.0))
+        .min_size(egui::vec2(46.0, 46.0))
+        .frame(true);
+    let r = ui.add_enabled(enabled, b);
+    r.on_hover_ui(|ui| {
+        ui.set_max_width(260.0);
+        ui.label(egui::RichText::new(label).strong());
+        ui.label(egui::RichText::new(desc).weak());
+    })
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}

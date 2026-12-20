@@ -2,7 +2,8 @@
 use super::jobs::{self, Job};
 use super::widgets::*;
 use super::{theme::*, App};
-use crate::db::Lead;
+use crate::db::{Change, Lead};
+use egui_phosphor::regular as ic;
 use eframe::egui::{self, RichText};
 
 #[derive(Default)]
@@ -17,6 +18,8 @@ pub struct ToolsState {
     pub leads_err: Option<String>,
     pub with_forwarders: bool,
     pub leads_dirty: bool,
+    pub plan_job: Option<Job<(String, Vec<Change>)>>,
+    pub pending: Option<(String, Vec<Change>)>,
 }
 
 impl App {
@@ -27,6 +30,11 @@ impl App {
             self.tools.result = Some(r);
             self.data_changed();
             self.tools.leads_dirty = true;
+        }
+        let mut planned = None;
+        jobs::poll(&mut self.tools.plan_job, &mut planned, &mut self.tools.err);
+        if planned.is_some() {
+            self.tools.pending = planned;
         }
         if !self.tools.loaded {
             self.tools.loaded = true;
@@ -67,6 +75,8 @@ impl App {
                 ui.colored_label(WARN, e);
             }
         });
+        ui.add_space(10.0);
+        self.tidy_toolbar(ui);
         ui.add_space(10.0);
         accordion(ui, "Step 2  Exclude words (hide irrelevant products)", true, |ui| {
             muted(ui, "Example: your search 'egg shell' also found shoes and paint. Enter words like: footwear, paint, shoe. Rows containing them are hidden.");
@@ -148,6 +158,105 @@ impl App {
         }
         if let Some(id) = open {
             self.open_company(id);
+        }
+    }
+}
+
+const GROUPS: &[(&str, &[(&str, &str, &str, &str, bool)])] = &[
+    // (action id, icon, label, description, needs preview)
+    ("Names", &[
+        ("merge", ic::GIT_MERGE, "Merge name variants", "Joins names that differ only by quotes, case, spaces or LLC/LTD endings.", false),
+        ("unknown", ic::QUESTION, "Group unknown names", "Puts N/A importers and exporters into one Unknown group left out of rankings.", false),
+    ]),
+    ("Product", &[
+        ("hide", ic::FUNNEL, "Hide irrelevant", "Hides rows containing your exclude words (Step 2 below).", false),
+    ]),
+    ("Quantity", &[
+        ("units", ic::SCALES, "Normalise units", "Converts weights in kg, MT, g or lb into kilograms.", true),
+        ("price_kg", ic::CURRENCY_DOLLAR, "Fill price per kg", "Calculates amount divided by kg where both are reported.", true),
+    ]),
+    ("Quality", &[
+        ("dups", ic::COPY, "Hide duplicates", "Hides identical shipments that came from overlapping databases.", false),
+        ("samples", ic::FLASK, "Mark samples and small shipments", "Applies the amount, weight and courier-word rules from Settings.", false),
+        ("incoterm", ic::TAG, "Fill Incoterm", "Reads CIF, FOB, FCA and similar codes; others stay N/A.", true),
+        ("outliers", ic::WARNING, "Flag price outliers", "Marks prices more than 3 times above or below the median for the same HS group.", true),
+    ]),
+    ("Leads", &[
+        ("contacts", ic::ADDRESS_BOOK, "Pull contacts and forwarders", "Copies contact text from the data and tags freight forwarders.", false),
+    ]),
+];
+
+impl App {
+    fn tidy_toolbar(&mut self, ui: &mut egui::Ui) {
+        let mut clicked: Option<(&'static str, bool)> = None;
+        let mut undo = false;
+        let (mut apply, mut cancel) = (false, false);
+        let pend_info = self.tools.pending.as_ref().map(|(n, c)| (n.clone(), c.len()));
+        let busy = self.tools.job.is_some() || self.tools.plan_job.is_some();
+        card(ui, "Tidy actions (do them one by one, left to right)", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (group, items) in GROUPS {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(*group).small().weak());
+                        ui.horizontal(|ui| {
+                            for (id, icon, label, desc, plan) in items.iter() {
+                                if icon_button(ui, icon, label, desc, !busy).clicked() {
+                                    clicked = Some((id, *plan));
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(14.0);
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Safety").small().weak());
+                    if icon_button(ui, ic::ARROW_COUNTER_CLOCKWISE, "Undo last action", "Reverses the most recent Quantity or Quality action.", !busy).clicked() {
+                        undo = true;
+                    }
+                });
+            });
+            if let Some((name, n)) = &pend_info {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(format!("'{name}': {n} rows will change."));
+                    if ui.button("Apply").clicked() { apply = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            }
+        });
+        if apply {
+            if let Some((n, c)) = self.tools.pending.take() {
+                self.tools.job = Some(jobs::spawn(&self.ctx, move |db| {
+                    let k = db.apply_action(&n, &c)?;
+                    Ok(format!("{n}: {k} rows updated. Use Undo to reverse."))
+                }));
+            }
+        }
+        if cancel { self.tools.pending = None; }
+        if undo {
+            self.tools.job = Some(jobs::spawn(&self.ctx, |db| {
+                Ok(match db.undo_last_action()? { Some(n) => format!("Undone: {n}."), None => "Nothing to undo.".into() })
+            }));
+        }
+        if let Some((id, plan)) = clicked {
+            self.tools.pending = None;
+            self.tools.result = None;
+            if plan {
+                self.tools.plan_job = Some(jobs::spawn(&self.ctx, move |db| Ok((id.to_string(), db.plan_action(id)?))));
+            } else {
+                let words = self.settings.exclude_words.clone();
+                let s = self.settings.clone();
+                self.tools.job = Some(jobs::spawn(&self.ctx, move |db| {
+                    Ok(match id {
+                        "merge" => format!("{} companies merged.", db.auto_merge_exact()?),
+                        "unknown" => format!("{} unknown-name groups marked.", db.mark_unknown_companies()?),
+                        "hide" => format!("{} irrelevant rows hidden.", db.apply_exclusions(&words)?),
+                        "dups" => format!("{} duplicate shipments hidden.", db.mark_duplicates()?),
+                        "samples" => format!("{} sample tags changed.", db.reapply_sample_rules(&s)?),
+                        _ => { let (c, f) = db.extract_contacts_and_forwarders()?; format!("{c} contacts added, {f} forwarders tagged.") }
+                    })
+                }));
+            }
         }
     }
 }

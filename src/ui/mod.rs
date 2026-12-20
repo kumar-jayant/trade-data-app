@@ -71,6 +71,8 @@ impl App {
             "settings" => Page::Settings,
             "cleanup" => Page::Cleanup,
             "leads" => Page::Leads,
+            "cleanup" => Page::Cleanup,
+            "leads" => Page::Leads,
             _ => Page::Dashboard,
         };
         let mut companies: companies::CompaniesState = Default::default();

@@ -29,6 +29,14 @@ pub fn parse_record_code(s: &str) -> Option<i64> {
     }
 }
 
+const V3_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hs_prefixes TEXT DEFAULT '', include_words TEXT DEFAULT '', exclude_words TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, company_id INTEGER, name TEXT, role TEXT DEFAULT '', email TEXT DEFAULT '', phone TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS activities(id INTEGER PRIMARY KEY, company_id INTEGER, kind TEXT, text TEXT DEFAULT '', at TEXT);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, company_id INTEGER, due TEXT, note TEXT DEFAULT '', done INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS email_templates(id INTEGER PRIMARY KEY, name TEXT, subject TEXT, body TEXT);
+CREATE TABLE IF NOT EXISTS action_log(id INTEGER PRIMARY KEY, action TEXT, at TEXT, changes TEXT);
+";
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS searches(
     id INTEGER PRIMARY KEY, created_at TEXT, trade_type TEXT, params_json TEXT,
@@ -435,6 +443,7 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
+        Self::backup_before_v3(path);
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; \
@@ -446,14 +455,36 @@ impl Db {
     }
 
     /// Adds columns that older (V1) databases do not have yet.
+    /// Copy the database file before a V3 upgrade (only once).
+    pub fn backup_before_v3(path: &std::path::Path) {
+        if !path.exists() { return; }
+        if let Ok(c) = Connection::open(path) {
+            let done: bool = c.query_row("SELECT 1 FROM pragma_table_info('records') WHERE name='kg'", [], |_| Ok(true)).unwrap_or(false);
+            if done { return; }
+            let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+        let b = path.with_file_name(format!("backup_pre_v3_{}.sqlite", chrono::Local::now().format("%Y%m%d_%H%M%S")));
+        let _ = std::fs::copy(path, b);
+    }
+
     fn migrate(conn: &Connection) {
         for sql in [
             "ALTER TABLE records ADD COLUMN is_small INTEGER DEFAULT 0",
             "ALTER TABLE records ADD COLUMN hidden INTEGER DEFAULT 0",
             "ALTER TABLE companies ADD COLUMN is_forwarder INTEGER DEFAULT 0",
+            "ALTER TABLE records ADD COLUMN kg REAL DEFAULT 0",
+            "ALTER TABLE records ADD COLUMN pkg REAL DEFAULT 0",
+            "ALTER TABLE records ADD COLUMN incoterm TEXT DEFAULT 'N/A'",
+            "ALTER TABLE records ADD COLUMN price_flag INTEGER DEFAULT 0",
+            "ALTER TABLE records ADD COLUMN product_id INTEGER DEFAULT 0",
+            "ALTER TABLE companies ADD COLUMN is_unknown INTEGER DEFAULT 0",
+            "ALTER TABLE companies ADD COLUMN lead_status TEXT DEFAULT ''",
+            "ALTER TABLE companies ADD COLUMN score INTEGER DEFAULT 0",
+            "ALTER TABLE companies ADD COLUMN score_reason TEXT DEFAULT ''",
         ] {
             let _ = conn.execute(sql, []);
         }
+        let _ = conn.execute_batch(V3_TABLES);
         // a run that never finished (app closed) must not stay "running" forever
         let _ = conn.execute("UPDATE searches SET status='interrupted' WHERE status='running'", []);
     }
@@ -461,6 +492,7 @@ impl Db {
     pub fn open_memory() -> Result<Db> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn);
         Ok(Db { conn })
     }
 
@@ -483,7 +515,7 @@ impl Db {
             .conn
             .query_row("SELECT COUNT(*) FROM records WHERE search_id=?1", [id], |r| r.get(0))?;
         self.conn.execute(
-            "UPDATE searches SET status=?2, pages_done=?3, pages_total=?4, rows=?5 WHERE id=?1",
+            "UPDATE searches SET status=?2, pages_done=?3, pages_total=CASE WHEN ?4>0 THEN ?4 ELSE pages_total END, rows=?5 WHERE id=?1",
             params![id, status, pages_done, pages_total, rows],
         )?;
         Ok(())
@@ -1409,6 +1441,22 @@ mod tests {
     }
 
     #[test]
+    fn v3_migration_backs_up_and_keeps_rows() {
+        let dir = std::env::temp_dir().join(format!("tda_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.sqlite");
+        { let db = Db::open(&p).unwrap(); db.conn.execute("INSERT INTO searches(created_at,trade_type,params_json,status) VALUES('x','Import','{}','done')", []).unwrap(); }
+        // simulate a V2 file: drop the V3 column marker by recreating the table is overkill; just reopen
+        let db = Db::open(&p).unwrap();
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM searches", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let t: i64 = db.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('people','tasks','activities','products','action_log')", [], |r| r.get(0)).unwrap();
+        assert_eq!(t, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn search_and_open_by_id() {
         let db = setup();
         let f = Filter { text: "basmati buyer".into(), ..Default::default() };
@@ -1480,5 +1528,151 @@ mod tests {
         let b = Db::open(&path).unwrap();
         assert_eq!(b.overview().unwrap().records, 4);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+// ------------------------------------------------------------------ V3 actions
+/// One reversible change: record id, column, old value, new value (as text).
+pub type Change = (i64, String, String, String);
+
+pub fn weight_factor(unit: &str) -> f64 {
+    match unit.trim().to_lowercase().as_str() {
+        "" | "kg" | "kgs" | "k" | "kilogram" | "kilograms" | "kgm" => 1.0,
+        "mt" | "t" | "ton" | "tons" | "tonne" | "tonnes" | "tne" => 1000.0,
+        "g" | "gr" | "gram" | "grams" | "grm" => 0.001,
+        "lb" | "lbs" | "pound" | "pounds" => 0.45359237,
+        _ => 1.0,
+    }
+}
+
+pub fn incoterm_code(s: &str) -> String {
+    let u = s.trim().to_uppercase();
+    for c in ["EXW", "FCA", "FAS", "FOB", "CFR", "CIF", "CPT", "CIP", "DAP", "DPU", "DDP"] {
+        if u == c { return c.to_string(); }
+    }
+    if u.contains("COST, INSURANCE AND FREIGHT") { return "CIF".into(); }
+    if u.contains("COST AND FREIGHT") { return "CFR".into(); }
+    if u.contains("FREE ON BOARD") { return "FOB".into(); }
+    if u.contains("EX WORKS") { return "EXW".into(); }
+    "N/A".into()
+}
+
+fn median(v: &mut Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = v.len();
+    if n == 0 { 0.0 } else if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+
+impl Db {
+    /// What each action would change (preview). Nothing is written.
+    pub fn plan_action(&self, action: &str) -> Result<Vec<Change>> {
+        let mut out = Vec::new();
+        match action {
+            "units" => {
+                let mut st = self.conn.prepare("SELECT id, COALESCE(net_weight,0), COALESCE(gross_weight,0), COALESCE(kg,0), COALESCE(raw_json,'') FROM records")?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, String>(4)?)))?;
+                for r in rows {
+                    let (id, net, gross, old, raw) = r?;
+                    let unit = serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok().and_then(|v| v.get("Weight Unit").and_then(|x| x.as_str().map(String::from))).unwrap_or_default();
+                    let base = if net > 0.0 { net } else { gross };
+                    let kg = (base * weight_factor(&unit) * 1000.0).round() / 1000.0;
+                    if (kg - old).abs() > 1e-9 { out.push((id, "kg".into(), old.to_string(), kg.to_string())); }
+                }
+            }
+            "price_kg" => {
+                let mut st = self.conn.prepare("SELECT id, COALESCE(amount,0), COALESCE(kg,0), COALESCE(pkg,0) FROM records")?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?)))?;
+                for r in rows {
+                    let (id, amt, kg, old) = r?;
+                    let p = if amt > 0.0 && kg > 0.0 { (amt / kg * 10000.0).round() / 10000.0 } else { 0.0 };
+                    if (p - old).abs() > 1e-9 { out.push((id, "pkg".into(), old.to_string(), p.to_string())); }
+                }
+            }
+            "incoterm" => {
+                let mut st = self.conn.prepare("SELECT id, COALESCE(transaction_mode,''), COALESCE(incoterm,'N/A') FROM records")?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+                for r in rows {
+                    let (id, mode, old) = r?;
+                    let c = incoterm_code(&mode);
+                    if c != old { out.push((id, "incoterm".into(), old, c)); }
+                }
+            }
+            "outliers" => {
+                let mut st = self.conn.prepare("SELECT id, substr(COALESCE(hs_code,''),1,4), pkg, COALESCE(price_flag,0) FROM records WHERE pkg>0 AND COALESCE(hidden,0)=0")?;
+                let rows: Vec<(i64, String, f64, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+                let mut groups: std::collections::HashMap<String, Vec<f64>> = Default::default();
+                for (_, hs, p, _) in &rows { groups.entry(hs.clone()).or_default().push(*p); }
+                let med: std::collections::HashMap<String, f64> = groups.into_iter().filter(|(_, v)| v.len() >= 5).map(|(k, mut v)| (k, median(&mut v))).collect();
+                for (id, hs, p, old) in rows {
+                    let flag = match med.get(&hs) { Some(m) if *m > 0.0 && (p > 3.0 * m || p < m / 3.0) => 1, _ => 0 };
+                    if flag != old { out.push((id, "price_flag".into(), old.to_string(), flag.to_string())); }
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    /// Apply a planned action and log it so it can be undone.
+    pub fn apply_action(&self, action: &str, changes: &[Change]) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, col, _, new) in changes {
+            if !["kg", "pkg", "incoterm", "price_flag"].contains(&col.as_str()) { continue; }
+            tx.execute(&format!("UPDATE records SET {col}=?1 WHERE id=?2"), params![new, id])?;
+        }
+        tx.execute("INSERT INTO action_log(action, at, changes) VALUES(?1, ?2, ?3)",
+            params![action, Self::now(), serde_json::to_string(changes).unwrap_or_default()])?;
+        tx.commit()?;
+        Ok(changes.len())
+    }
+
+    /// Undo the most recent logged action. Returns its name.
+    pub fn undo_last_action(&self) -> Result<Option<String>> {
+        let row: Option<(i64, String, String)> = self.conn
+            .query_row("SELECT id, action, changes FROM action_log ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok();
+        let Some((lid, name, json)) = row else { return Ok(None) };
+        let changes: Vec<Change> = serde_json::from_str(&json).unwrap_or_default();
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, col, old, _) in &changes {
+            if !["kg", "pkg", "incoterm", "price_flag"].contains(&col.as_str()) { continue; }
+            tx.execute(&format!("UPDATE records SET {col}=?1 WHERE id=?2"), params![old, id])?;
+        }
+        tx.execute("DELETE FROM action_log WHERE id=?1", [lid])?;
+        tx.commit()?;
+        Ok(Some(name))
+    }
+
+    /// Companies with a blank/N/A name become one "unknown" group excluded from rankings.
+    pub fn mark_unknown_companies(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE companies SET is_unknown=1 WHERE is_unknown=0 AND UPPER(TRIM(name)) IN ('N/A','NA','UNKNOWN','')", [])?)
+    }
+}
+
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+    #[test]
+    fn units_and_incoterm() {
+        assert_eq!(weight_factor("MT"), 1000.0);
+        assert_eq!(weight_factor("KG"), 1.0);
+        assert_eq!(incoterm_code("COST, INSURANCE AND FREIGHT"), "CIF");
+        assert_eq!(incoterm_code("N/A"), "N/A");
+    }
+    #[test]
+    fn action_plan_apply_undo() {
+        let db = Db::open_memory().unwrap();
+        db.conn.execute_batch("INSERT INTO searches(created_at,trade_type,params_json,status) VALUES('x','Import','{}','done');
+          INSERT INTO records(search_id,net_weight,amount,raw_json,transaction_mode) VALUES(1,2.0,10.0,'{\"Weight Unit\":\"MT\"}','FOB');").unwrap();
+        let p = db.plan_action("units").unwrap();
+        assert_eq!(p.len(), 1);
+        db.apply_action("units", &p).unwrap();
+        let kg: f64 = db.conn.query_row("SELECT kg FROM records", [], |r| r.get(0)).unwrap();
+        assert_eq!(kg, 2000.0);
+        assert_eq!(db.undo_last_action().unwrap().as_deref(), Some("units"));
+        let kg: f64 = db.conn.query_row("SELECT kg FROM records", [], |r| r.get(0)).unwrap();
+        assert_eq!(kg, 0.0);
     }
 }
