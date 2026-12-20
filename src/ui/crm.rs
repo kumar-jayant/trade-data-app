@@ -3,7 +3,9 @@ use super::jobs::{self, Job};
 use super::widgets::*;
 use super::{theme::*, App};
 use crate::db::{CrmData, STATUSES};
+use crate::gmail::{GCmd, GEvent};
 use eframe::egui::{self, RichText};
+use std::sync::mpsc::{Receiver, Sender};
 use egui_phosphor::regular as ic;
 
 #[derive(Default)]
@@ -16,7 +18,18 @@ pub struct CrmState {
     pub dirty: bool,
     pub loaded: bool,
     pub np: crate::db::Person,
+    pub gmail: Option<GSession>,
     pub tmpl: usize,
+}
+
+pub struct GSession {
+    pub rx: Receiver<GEvent>,
+    pub tx: Sender<GCmd>,
+    pub company: i64,
+    pub name: String,
+    pub status: String,
+    pub preview: Option<(String, String, String)>,
+    pub finished: bool,
 }
 
 pub enum Act { AddPerson(i64, crate::db::Person), DelPerson(i64), Email(i64), Add(i64), Status(i64, String), Quick(i64, &'static str, i64), Done(i64) }
@@ -47,10 +60,48 @@ impl App {
             let sel = self.crm.sel;
             self.crm.job = Some(jobs::spawn(&self.ctx, move |db| db.crm_data(sel)));
         }
+        let mut finished_sent: Option<i64> = None;
+        if let Some(g) = &mut self.crm.gmail {
+            while let Ok(e) = g.rx.try_recv() {
+                match e {
+                    GEvent::Log(m) => g.status = m,
+                    GEvent::NeedSignIn => g.status = "Sign in to Gmail in the browser window. I will continue automatically.".into(),
+                    GEvent::Ready { to, subject, body } => { g.status = "Draft is ready in Gmail. Check it, then approve here.".into(); g.preview = Some((to, subject, body)); }
+                    GEvent::Sent => { g.status = "Sent after your approval.".into(); g.finished = true; finished_sent = Some(g.company); }
+                    GEvent::Drafted => { g.status = "Saved as a Gmail draft. Nothing was sent.".into(); g.finished = true; }
+                    GEvent::Cancelled => { g.status = "Cancelled. Nothing was sent.".into(); g.finished = true; }
+                    GEvent::Failed(m) => { g.status = format!("Failed: {m}. You can use 'Compose email' (mail app) instead."); g.finished = true; }
+                }
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        if let Some(c) = finished_sent { self.crm_do(Act::Quick(c, "Email sent via Gmail", 3)); }
         heading(ui, "CRM");
         muted(ui, "Start from Opportunities: press the + button on a buyer. Actions record the date automatically.");
         if let Some(e) = &self.crm.err { ui.colored_label(WARN, e); }
         let mut acts: Vec<Act> = Vec::new();
+        let mut gcmd: Option<GCmd> = None;
+        let mut start_gmail: Option<(i64, String, String, String, String)> = None;
+        let mut close_panel = false;
+        if let Some(g) = &self.crm.gmail {
+            card(ui, &format!("Gmail draft for {}", g.name), |ui| {
+                ui.label(&g.status);
+                if let Some((to, subject, body)) = &g.preview {
+                    ui.label(RichText::new(format!("To: {to}")).strong());
+                    ui.label(RichText::new(format!("Subject: {subject}")).strong());
+                    egui::ScrollArea::vertical().max_height(140.0).id_salt("gbody").show(ui, |ui| { ui.label(body); });
+                }
+                ui.horizontal(|ui| {
+                    if !g.finished && g.preview.is_some() {
+                        if primary_button(ui, "Approve and send").clicked() { gcmd = Some(GCmd::Send); }
+                        if ui.button("Save as draft only").clicked() { gcmd = Some(GCmd::SaveDraft); }
+                    }
+                    if !g.finished && ui.button("Cancel").clicked() { gcmd = Some(GCmd::Cancel); }
+                    if g.finished && ui.button("Close").clicked() { close_panel = true; }
+                });
+            });
+            ui.add_space(8.0);
+        }
         let mut open = None;
         let mut select = None;
         if let Some(d) = &self.crm.data {
@@ -119,6 +170,12 @@ impl App {
                                         });
                                         let who = d.people.iter().find(|p| !p.email.is_empty());
                                         let tip = if who.is_some() { "Opens a pre-filled email in your mail app. You review and press Send there. The app logs it and sets a 3-day follow-up." } else { "Add a contact person with an email first." };
+                                        if icon_button(ui, ic::ENVELOPE, "Draft in Gmail", "Opens Gmail in the app's browser window and fills the email. You sign in yourself. Nothing is sent until you press Approve and send here.", who.is_some() && self.crm.gmail.as_ref().map(|g| g.finished).unwrap_or(true)).clicked() {
+                                            if let Some(w) = who {
+                                                let (su, bo) = crate::db::fill_template(t, &l.name, &w.name);
+                                                start_gmail = Some((l.id, l.name.clone(), w.email.clone(), su, bo));
+                                            }
+                                        }
                                         if icon_button(ui, ic::PAPER_PLANE_TILT, "Compose email", tip, who.is_some()).clicked() {
                                             if let Some(w) = who {
                                                 let url = crate::db::mailto(t, &l.name, &w.name, &w.email);
@@ -153,6 +210,15 @@ impl App {
                     ui.add_space(4.0);
                 }
             });
+        }
+        if let Some(cmd) = gcmd { if let Some(g) = &self.crm.gmail { let _ = g.tx.send(cmd); } }
+        if close_panel { self.crm.gmail = None; }
+        if let Some((company, name, to, su, bo)) = start_gmail {
+            let (etx, erx) = std::sync::mpsc::channel();
+            let (ctx_tx, crx) = std::sync::mpsc::channel();
+            let rc = self.ctx.clone();
+            crate::gmail::start(to, su, bo, self.settings.clone(), etx, crx, std::sync::Arc::new(move || rc.request_repaint()));
+            self.crm.gmail = Some(GSession { rx: erx, tx: ctx_tx, company, name, status: "Opening Gmail...".into(), preview: None, finished: false });
         }
         if let Some(id) = select { self.crm.sel = Some(id); self.crm.dirty = true; }
         if let Some(id) = open { self.open_company(id); }

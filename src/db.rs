@@ -1835,6 +1835,11 @@ impl Db {
 pub fn pct_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect()
 }
+/// Subject and body with {company} and {contact} filled in.
+pub fn fill_template(t: &Template, company: &str, contact: &str) -> (String, String) {
+    let f = |s: &str| s.replace("{company}", company).replace("{contact}", if contact.is_empty() { "Sir/Madam" } else { contact });
+    (f(&t.subject), f(&t.body))
+}
 /// mailto: link with {company} and {contact} filled in.
 pub fn mailto(t: &Template, company: &str, contact: &str, to: &str) -> String {
     let f = |s: &str| s.replace("{company}", company).replace("{contact}", if contact.is_empty() { "Sir/Madam" } else { contact });

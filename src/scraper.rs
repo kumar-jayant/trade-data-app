@@ -136,15 +136,15 @@ async fn state(page: &Page) -> Option<PageState> {
     serde_json::from_str(&s).ok()
 }
 
-async fn resolve_browser(ctx: &Ctx, settings: &Settings) -> Result<PathBuf> {
+pub(crate) async fn resolve_browser(log: &dyn Fn(String), settings: &Settings) -> Result<PathBuf> {
     if !settings.chromium_path.trim().is_empty() {
         let p = PathBuf::from(settings.chromium_path.trim());
         if p.exists() {
             return Ok(p);
         }
-        ctx.log(format!("Chromium path '{}' not found, using the downloaded one.", p.display()));
+        log(format!("Chromium path '{}' not found, using the downloaded one.", p.display()));
     }
-    ctx.log("Preparing Chromium (the first run downloads about 150 MB, please wait)...");
+    log("Preparing Chromium (the first run downloads about 150 MB, please wait)...".to_string());
     let dir = data_dir().join("chromium");
     std::fs::create_dir_all(&dir)?;
     let opts = BrowserFetcherOptions::builder()
@@ -152,7 +152,7 @@ async fn resolve_browser(ctx: &Ctx, settings: &Settings) -> Result<PathBuf> {
         .build()
         .map_err(|e| anyhow!("{e}"))?;
     let info = BrowserFetcher::new(opts).fetch().await.map_err(|e| anyhow!("Chromium download failed: {e}"))?;
-    ctx.log(format!("Chromium ready: {}", info.executable_path.display()));
+    log(format!("Chromium ready: {}", info.executable_path.display()));
     Ok(info.executable_path)
 }
 
@@ -177,7 +177,7 @@ async fn run(
     *search_id_out = search_id;
     db.update_search(search_id, "running", (next_page as i64) - 1, 0)?;
 
-    let exe = resolve_browser(ctx, settings).await?;
+    let exe = resolve_browser(&|m| ctx.log(m), settings).await?;
     let mut builder = BrowserConfig::builder()
         .chrome_executable(exe)
         .user_data_dir(data_dir().join("browser-profile"))

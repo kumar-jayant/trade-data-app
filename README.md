@@ -73,3 +73,8 @@ built-in pauses, and without trying to bypass captchas.
 - **Home:** four step buttons (Collect, Clean up, Explore, Leads). **Merge:** "Confirm all" merges every suggested pair after one extra confirmation; each merge can be undone.
 - **Not yet:** country and product price panels, template editor.
 - Prices are observed customs unit values, not supplier quotations. All figures cover only the records you collected.
+
+## Report and Gmail drafting
+
+- **Report:** Data & System > Report. Tick what to include (data summary, logs, search history, features used, settings, system info, optional database copy with contacts removed) and export one `.zip` to share. Logs are in `app.log` in the data folder.
+- **Draft in Gmail:** on a CRM lead with a contact email. The app opens Gmail in its own Chromium window (you sign in yourself, in a separate profile) and fills the email. Nothing is sent until you press "Approve and send" in the app; "Save as draft only" and "Cancel" are also there. The steps are in `gmail.js`; a fixed copy in the data folder overrides the built-in one if Gmail changes. Not tested against real Gmail by the developer; Google may refuse sign-in in an automated browser, in which case use "Compose email" (mail app).

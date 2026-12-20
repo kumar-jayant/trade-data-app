@@ -1,6 +1,7 @@
 pub mod cleaning;
 pub mod db;
 pub mod export;
+pub mod gmail;
 pub mod logging;
 pub mod report;
 pub mod scraper;
