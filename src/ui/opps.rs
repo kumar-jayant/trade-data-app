@@ -27,6 +27,7 @@ impl App {
         if self.opps.job.is_some() { ui.spinner(); }
         if let Some(e) = &self.opps.err { ui.colored_label(WARN, e); }
         let mut open = None;
+        let mut add = None;
         if let Some((list, p)) = &self.opps.list {
             ui.add_space(6.0);
             card(ui, "Price per kg across all visible shipments", |ui| {
@@ -50,7 +51,10 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}", o.score)).size(22.0).color(ACCENT));
                             ui.vertical(|ui| {
-                                if ui.link(RichText::new(&o.name).strong()).clicked() { open = Some(o.id); }
+                                ui.horizontal(|ui| {
+                                    if ui.link(RichText::new(&o.name).strong()).clicked() { open = Some(o.id); }
+                                    if icon_button(ui, egui_phosphor::regular::PLUS_CIRCLE, "Add to CRM", "Creates a lead with status New prospect and starts its timeline.", true).clicked() { add = Some(o.id); }
+                                });
                                 ui.label(RichText::new(format!(
                                     "{}  |  {} shipments  |  {} suppliers  |  {}  |  last {}",
                                     o.country, int(o.shipments), o.suppliers, if o.kg > 0.0 { weight(o.kg) } else { money(o.value) }, o.last
@@ -64,5 +68,6 @@ impl App {
             });
         }
         if let Some(id) = open { self.open_company(id); }
+        if let Some(id) = add { self.crm_do(super::crm::Act::Add(id)); }
     }
 }

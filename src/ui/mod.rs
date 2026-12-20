@@ -7,6 +7,7 @@ mod offline;
 mod settings_view;
 mod tools;
 mod opps;
+mod crm;
 pub mod theme;
 pub mod widgets;
 
@@ -30,6 +31,7 @@ pub enum Page {
     Cleanup,
     Leads,
     Opps,
+    Crm,
     Settings,
 }
 
@@ -50,6 +52,7 @@ pub struct App {
     pub set: settings_view::SettingsState,
     pub tools: tools::ToolsState,
     pub opps: opps::OppsState,
+    pub crm: crm::CrmState,
     pub palette_open: bool,
     pub palette_q: String,
 }
@@ -75,6 +78,7 @@ impl App {
             "cleanup" => Page::Cleanup,
             "leads" => Page::Leads,
             "opps" => Page::Opps,
+            "crm" => Page::Crm,
             _ => Page::Dashboard,
         };
         let mut companies: companies::CompaniesState = Default::default();
@@ -103,6 +107,7 @@ impl App {
             set: Default::default(),
             tools: Default::default(),
             opps: Default::default(),
+            crm: Default::default(),
             palette_open: false,
             palette_q: String::new(),
         }
@@ -160,6 +165,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
             (Page::Dashboard, regular::HOUSE, "Dashboard"),
             (Page::Offline, regular::MAGNIFYING_GLASS, "Offline search"),
             (Page::Opps, regular::TARGET, "Opportunities"),
+            (Page::Crm, regular::HANDSHAKE, "CRM"),
             (Page::Product, regular::PACKAGE, "Product"),
             (Page::Country, regular::GLOBE, "Country"),
         ],
@@ -332,6 +338,7 @@ impl eframe::App for App {
                 Page::Cleanup => self.show_cleanup(ui),
                 Page::Leads => self.show_leads(ui),
                 Page::Opps => self.show_opps(ui),
+                Page::Crm => self.show_crm(ui),
                 Page::Settings => self.show_settings(ui),
             });
 

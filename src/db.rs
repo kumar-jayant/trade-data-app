@@ -1741,3 +1741,81 @@ impl Db {
         Ok(out)
     }
 }
+
+// ------------------------------------------------------------------ V3 CRM
+pub const STATUSES: &[&str] = &["New prospect", "Researching", "Contact identified", "Initial email sent", "Follow-up pending", "Replied",
+    "Discussion ongoing", "Quotation sent", "Negotiation", "Customer acquired", "Not interested", "On hold"];
+
+#[derive(Debug, Clone)]
+pub struct CrmLead { pub id: i64, pub name: String, pub status: String, pub next_due: String, pub last: String }
+#[derive(Debug, Clone)]
+pub struct TodayItem { pub task_id: i64, pub company_id: i64, pub name: String, pub due: String, pub note: String, pub overdue: bool }
+#[derive(Debug, Clone, Default)]
+pub struct CrmData { pub leads: Vec<CrmLead>, pub today: Vec<TodayItem>, pub not_contacted: Vec<(i64, String)>, pub timeline: Vec<(String, String, String)> }
+
+impl Db {
+    pub fn log_activity(&self, company: i64, kind: &str, text: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO activities(company_id, kind, text, at) VALUES(?1,?2,?3,?4)", params![company, kind, text, Self::now()])?;
+        Ok(())
+    }
+    pub fn add_to_crm(&self, company: i64) -> Result<()> {
+        let cur: String = self.conn.query_row("SELECT COALESCE(lead_status,'') FROM companies WHERE id=?1", [company], |r| r.get(0))?;
+        if cur.is_empty() {
+            self.conn.execute("UPDATE companies SET lead_status='New prospect' WHERE id=?1", [company])?;
+            self.log_activity(company, "Prospect added", "Added from Opportunities")?;
+        }
+        Ok(())
+    }
+    pub fn set_status(&self, company: i64, status: &str) -> Result<()> {
+        self.conn.execute("UPDATE companies SET lead_status=?2 WHERE id=?1", params![company, status])?;
+        self.log_activity(company, "Status", status)
+    }
+    /// Quick action: records the event now; `days` > 0 also schedules a follow-up and marks older open follow-ups done.
+    pub fn quick_action(&self, company: i64, kind: &str, follow_days: i64) -> Result<()> {
+        self.log_activity(company, kind, "")?;
+        if follow_days > 0 {
+            self.conn.execute("UPDATE tasks SET done=1 WHERE company_id=?1 AND done=0", [company])?;
+            let due = (chrono::Local::now().date_naive() + chrono::Duration::days(follow_days)).format("%Y-%m-%d").to_string();
+            self.conn.execute("INSERT INTO tasks(company_id, due, note) VALUES(?1,?2,?3)", params![company, due, format!("Follow up after: {kind}")])?;
+        }
+        Ok(())
+    }
+    pub fn finish_task(&self, task: i64) -> Result<()> { self.conn.execute("UPDATE tasks SET done=1 WHERE id=?1", [task])?; Ok(()) }
+
+    pub fn crm_data(&self, selected: Option<i64>) -> Result<CrmData> {
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let mut d = CrmData::default();
+        let mut st = self.conn.prepare("SELECT c.id, c.name, c.lead_status, COALESCE((SELECT MIN(due) FROM tasks t WHERE t.company_id=c.id AND t.done=0),''), \
+            COALESCE((SELECT MAX(at) FROM activities a WHERE a.company_id=c.id),'') FROM companies c WHERE COALESCE(c.lead_status,'')<>'' AND c.merged_into IS NULL ORDER BY c.name")?;
+        d.leads = st.query_map([], |r| Ok(CrmLead { id: r.get(0)?, name: r.get(1)?, status: r.get(2)?, next_due: r.get(3)?, last: r.get(4)? }))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare("SELECT t.id, t.company_id, c.name, t.due, t.note FROM tasks t JOIN companies c ON c.id=t.company_id WHERE t.done=0 AND t.due<=?1 ORDER BY t.due")?;
+        d.today = st.query_map([&today], |r| { let due: String = r.get(3)?; Ok(TodayItem { task_id: r.get(0)?, company_id: r.get(1)?, name: r.get(2)?, overdue: due < today, due, note: r.get(4)? }) })?.collect::<rusqlite::Result<_>>()?;
+        d.not_contacted = d.leads.iter().filter(|l| l.status == "New prospect" && l.next_due.is_empty()).map(|l| (l.id, l.name.clone())).collect();
+        if let Some(id) = selected {
+            let mut st = self.conn.prepare("SELECT at, kind, text FROM activities WHERE company_id=?1 ORDER BY id DESC LIMIT 100")?;
+            d.timeline = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(d)
+    }
+}
+
+#[cfg(test)]
+mod crm_tests {
+    use super::*;
+    #[test]
+    fn crm_flow() {
+        let db = Db::open_memory().unwrap();
+        db.conn.execute("INSERT INTO companies(name,norm) VALUES('ABC','ABC')", []).unwrap();
+        db.add_to_crm(1).unwrap();
+        db.add_to_crm(1).unwrap(); // idempotent
+        db.quick_action(1, "Sent email", 3).unwrap();
+        let d = db.crm_data(Some(1)).unwrap();
+        assert_eq!(d.leads.len(), 1);
+        assert_eq!(d.timeline.len(), 2);
+        assert!(d.today.is_empty()); // due in 3 days
+        db.conn.execute("UPDATE tasks SET due='2000-01-01'", []).unwrap();
+        let d = db.crm_data(None).unwrap();
+        assert_eq!(d.today.len(), 1);
+        assert!(d.today[0].overdue);
+    }
+}
