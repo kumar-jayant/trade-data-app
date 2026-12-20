@@ -464,6 +464,7 @@ impl Db {
             let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
         let b = path.with_file_name(format!("backup_pre_v3_{}.sqlite", chrono::Local::now().format("%Y%m%d_%H%M%S")));
+        crate::logging::info(&format!("pre-V3 backup written: {}", b.display()));
         let _ = std::fs::copy(path, b);
     }
 
@@ -1621,6 +1622,7 @@ impl Db {
             if !["kg", "pkg", "incoterm", "price_flag"].contains(&col.as_str()) { continue; }
             tx.execute(&format!("UPDATE records SET {col}=?1 WHERE id=?2"), params![new, id])?;
         }
+        crate::logging::info(&format!("action '{action}' applied to {} rows", changes.len()));
         tx.execute("INSERT INTO action_log(action, at, changes) VALUES(?1, ?2, ?3)",
             params![action, Self::now(), serde_json::to_string(changes).unwrap_or_default()])?;
         tx.commit()?;
@@ -1977,5 +1979,98 @@ mod product_tests {
         let pid = db.list_products().unwrap()[0].id;
         let tagged: i64 = db.conn.query_row("SELECT COUNT(*) FROM records WHERE product_id=?1", [pid], |r| r.get(0)).unwrap();
         assert_eq!(tagged, 2);
+    }
+}
+
+// ------------------------------------------------------------------ report data
+impl Db {
+    fn count(&self, sql: &str) -> i64 { self.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) }
+
+    /// Counts only; no company rows.
+    pub fn report_summary(&self) -> Result<serde_json::Value> {
+        let tables = ["records", "searches", "companies", "aliases", "merges", "contacts", "people", "activities", "tasks", "products", "email_templates", "action_log", "saved_filters"];
+        let mut t = serde_json::Map::new();
+        for n in tables { t.insert(n.into(), self.count(&format!("SELECT COUNT(*) FROM {n}")).into()); }
+        let mut status = serde_json::Map::new();
+        let mut st = self.conn.prepare("SELECT COALESCE(lead_status,''), COUNT(*) FROM companies WHERE COALESCE(lead_status,'')<>'' GROUP BY 1")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? { let (k, v) = r?; status.insert(k, v.into()); }
+        Ok(serde_json::json!({
+            "tables": t,
+            "records": {
+                "import": self.count("SELECT COUNT(*) FROM records WHERE trade_type='Import'"),
+                "export": self.count("SELECT COUNT(*) FROM records WHERE trade_type='Export'"),
+                "hidden_irrelevant": self.count("SELECT COUNT(*) FROM records WHERE hidden=1"),
+                "hidden_duplicate": self.count("SELECT COUNT(*) FROM records WHERE hidden=2"),
+                "samples": self.count("SELECT COUNT(*) FROM records WHERE is_sample=1"),
+                "small_shipments": self.count("SELECT COUNT(*) FROM records WHERE is_small=1"),
+                "with_amount": self.count("SELECT COUNT(*) FROM records WHERE amount>0"),
+                "with_weight": self.count("SELECT COUNT(*) FROM records WHERE net_weight>0 OR gross_weight>0"),
+                "with_kg_normalised": self.count("SELECT COUNT(*) FROM records WHERE kg>0"),
+                "with_price_per_kg": self.count("SELECT COUNT(*) FROM records WHERE pkg>0"),
+                "price_outliers": self.count("SELECT COUNT(*) FROM records WHERE price_flag=1"),
+                "incoterm_known": self.count("SELECT COUNT(*) FROM records WHERE incoterm<>'N/A'"),
+                "with_product_group": self.count("SELECT COUNT(*) FROM records WHERE product_id<>0"),
+                "first_date": self.conn.query_row("SELECT MIN(trade_date) FROM records", [], |r| r.get::<_, Option<String>>(0)).unwrap_or(None),
+                "last_date": self.conn.query_row("SELECT MAX(trade_date) FROM records", [], |r| r.get::<_, Option<String>>(0)).unwrap_or(None),
+            },
+            "companies": {
+                "unknown_name": self.count("SELECT COUNT(*) FROM companies WHERE is_unknown=1"),
+                "freight_forwarders": self.count("SELECT COUNT(*) FROM companies WHERE is_forwarder=1"),
+                "merged_away": self.count("SELECT COUNT(*) FROM companies WHERE merged_into IS NOT NULL"),
+                "crm_leads_by_status": status,
+            },
+            "open_follow_ups": self.count("SELECT COUNT(*) FROM tasks WHERE done=0"),
+        }))
+    }
+
+    pub fn report_searches(&self) -> Result<serde_json::Value> {
+        let mut st = self.conn.prepare("SELECT id, created_at, trade_type, params_json, status, pages_done, pages_total, rows FROM searches ORDER BY id")?;
+        let v: Vec<serde_json::Value> = st.query_map([], |r| Ok(serde_json::json!({
+            "id": r.get::<_, i64>(0)?, "created": r.get::<_, String>(1)?, "type": r.get::<_, String>(2)?,
+            "params": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(3)?).unwrap_or_default(),
+            "status": r.get::<_, String>(4)?, "pages_done": r.get::<_, i64>(5)?, "pages_total": r.get::<_, i64>(6)?, "rows": r.get::<_, i64>(7)?,
+        })))?.collect::<rusqlite::Result<_>>()?;
+        Ok(serde_json::Value::Array(v))
+    }
+
+    pub fn report_usage(&self) -> Result<serde_json::Value> {
+        let mut st = self.conn.prepare("SELECT action, COUNT(*), MAX(at) FROM action_log GROUP BY action")?;
+        let acts: Vec<serde_json::Value> = st.query_map([], |r| Ok(serde_json::json!({"action": r.get::<_, String>(0)?, "times": r.get::<_, i64>(1)?, "last": r.get::<_, String>(2)?})))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare("SELECT kind, COUNT(*) FROM activities GROUP BY kind")?;
+        let crm: Vec<serde_json::Value> = st.query_map([], |r| Ok(serde_json::json!({"kind": r.get::<_, String>(0)?, "times": r.get::<_, i64>(1)?})))?.collect::<rusqlite::Result<_>>()?;
+        Ok(serde_json::json!({"app_version": env!("CARGO_PKG_VERSION"), "undoable_actions_in_log": acts, "crm_activity_counts": crm}))
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    #[test]
+    fn report_zip_respects_choices_and_redacts() {
+        let dir = std::env::temp_dir().join(format!("tda_rep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("t.sqlite");
+        let db = Db::open(&src).unwrap();
+        db.conn.execute_batch("INSERT INTO searches(created_at,trade_type,params_json,status) VALUES('x','Import','{}','done');
+            INSERT INTO records(search_id,raw_json) VALUES(1,'{\"Importer\":\"A\",\"Contact Email\":\"a@b.com\"}');
+            INSERT INTO people(company_id,name,email) VALUES(1,'X','x@y.com');").unwrap();
+        let out = dir.join("r.zip");
+        let it = crate::report::Items { database: true, summary: true, hide_contacts: true, ..Default::default() };
+        crate::report::export(&db, &out, &it, &Settings::default()).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+        assert!(names.contains(&"database.sqlite".to_string()) && names.contains(&"summary.json".to_string()));
+        assert!(!names.iter().any(|n| n.starts_with("logs/") || n == "settings.json"));
+        let mut buf = vec![];
+        std::io::Read::read_to_end(&mut z.by_name("database.sqlite").unwrap(), &mut buf).unwrap();
+        let cp = dir.join("copy.sqlite");
+        std::fs::write(&cp, buf).unwrap();
+        let c = rusqlite::Connection::open(&cp).unwrap();
+        let raw: String = c.query_row("SELECT raw_json FROM records", [], |r| r.get(0)).unwrap();
+        assert!(!raw.contains("a@b.com") && raw.contains("Importer"));
+        let p: i64 = c.query_row("SELECT COUNT(*) FROM people", [], |r| r.get(0)).unwrap();
+        assert_eq!(p, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

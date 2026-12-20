@@ -80,7 +80,9 @@ impl Ctx {
     }
 
     fn log(&self, m: impl Into<String>) {
-        self.send(Event::Log(m.into()));
+        let m: String = m.into();
+        crate::logging::info(&m);
+        self.send(Event::Log(m));
     }
 
     /// Pause and wait for the user. Returns false if they chose to stop.

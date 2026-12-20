@@ -8,6 +8,7 @@ mod settings_view;
 mod tools;
 mod opps;
 mod crm;
+mod report;
 pub mod theme;
 pub mod widgets;
 
@@ -32,6 +33,7 @@ pub enum Page {
     Leads,
     Opps,
     Crm,
+    Report,
     Settings,
 }
 
@@ -53,6 +55,7 @@ pub struct App {
     pub tools: tools::ToolsState,
     pub opps: opps::OppsState,
     pub crm: crm::CrmState,
+    pub report: report::ReportState,
     pub palette_open: bool,
     pub palette_q: String,
 }
@@ -79,6 +82,7 @@ impl App {
             "leads" => Page::Leads,
             "opps" => Page::Opps,
             "crm" => Page::Crm,
+            "report" => Page::Report,
             _ => Page::Dashboard,
         };
         let mut companies: companies::CompaniesState = Default::default();
@@ -108,6 +112,7 @@ impl App {
             tools: Default::default(),
             opps: Default::default(),
             crm: Default::default(),
+            report: Default::default(),
             palette_open: false,
             palette_q: String::new(),
         }
@@ -179,7 +184,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
             (Page::Leads, regular::ADDRESS_BOOK, "Leads"),
         ],
     ),
-    ("DATA & SYSTEM", &[(Page::Cleanup, regular::BROOM, "Clean up"), (Page::Settings, regular::GEAR, "Settings")]),
+    ("DATA & SYSTEM", &[(Page::Cleanup, regular::BROOM, "Clean up"), (Page::Report, regular::FILE_ARROW_UP, "Report"), (Page::Settings, regular::GEAR, "Settings")]),
 ];
 
 use egui_phosphor::regular;
@@ -339,6 +344,7 @@ impl eframe::App for App {
                 Page::Leads => self.show_leads(ui),
                 Page::Opps => self.show_opps(ui),
                 Page::Crm => self.show_crm(ui),
+                Page::Report => self.show_report(ui),
                 Page::Settings => self.show_settings(ui),
             });
 

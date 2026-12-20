@@ -3,6 +3,7 @@
 use trade_data_app::ui::App;
 
 fn main() -> eframe::Result<()> {
+    trade_data_app::logging::init();
     // TDA_WIN=WxH: window size override, used for screenshots in tests
     let size = std::env::var("TDA_WIN")
         .ok()

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
 anyhow = "1.0.105"
 chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime", "_fetcher-rusttls-tokio", "bytes"] }
 chrono = "0.4.46"
