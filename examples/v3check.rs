@@ -9,9 +9,9 @@ fn main() {
         println!("{a}: {} changes", c.len());
         db.apply_action(a, &c).unwrap();
     }
-    let pp = db.price_panel("", "").unwrap();
+    let pp = db.price_panel("", "", 0).unwrap();
     println!("price: n={} med={:.2} p25={:.2} p75={:.2} conf={}", pp.n, pp.median, pp.p25, pp.p75, pp.confidence());
-    for o in db.opportunities(5).unwrap() {
+    for o in db.opportunities(5, 0).unwrap() {
         println!("{} | {} | n={} sup={} | {}", o.score, o.name, o.shipments, o.suppliers, o.reason);
     }
 }

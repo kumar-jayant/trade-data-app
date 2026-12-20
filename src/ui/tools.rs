@@ -20,6 +20,9 @@ pub struct ToolsState {
     pub leads_dirty: bool,
     pub plan_job: Option<Job<(String, Vec<Change>)>>,
     pub pending: Option<(String, Vec<Change>)>,
+    pub prods: Vec<crate::db::Product>,
+    pub prods_loaded: bool,
+    pub np: crate::db::Product,
 }
 
 impl App {
@@ -77,6 +80,8 @@ impl App {
         });
         ui.add_space(10.0);
         self.tidy_toolbar(ui);
+        ui.add_space(10.0);
+        self.product_groups(ui);
         ui.add_space(10.0);
         accordion(ui, "Step 2  Exclude words (hide irrelevant products)", true, |ui| {
             muted(ui, "Example: your search 'egg shell' also found shoes and paint. Enter words like: footwear, paint, shoe. Rows containing them are hidden.");
@@ -257,6 +262,52 @@ impl App {
                     })
                 }));
             }
+        }
+    }
+}
+
+impl App {
+    fn product_groups(&mut self, ui: &mut egui::Ui) {
+        if !self.tools.prods_loaded {
+            self.tools.prods_loaded = true;
+            self.tools.prods = self.db.list_products().unwrap_or_default();
+        }
+        let mut save = false;
+        let mut del = None;
+        let mut assign = false;
+        accordion(ui, "Product groups (one product = HS codes + words)", true, |ui| {
+            muted(ui, "Example: Citric acid, HS 2918, words CITRIC, exclude SHOE. Then press 'Assign'. Opportunities and prices can then be filtered per product.");
+            for p in &self.tools.prods {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&p.name).strong());
+                    ui.label(RichText::new(format!("HS {}  |  words {}  |  exclude {}", p.hs_prefixes, p.include_words, p.exclude_words)).color(MUTED).size(13.0));
+                    if icon_button(ui, ic::TRASH, "Delete group", "Removes the group and untags its rows. Shipments are kept.", true).clicked() { del = Some(p.id); }
+                });
+            }
+            ui.add_space(6.0);
+            egui::Grid::new("np_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Name"); ui.text_edit_singleline(&mut self.tools.np.name); ui.end_row();
+                ui.label("HS codes starting with"); ui.text_edit_singleline(&mut self.tools.np.hs_prefixes); ui.end_row();
+                ui.label("Words (any)"); ui.text_edit_singleline(&mut self.tools.np.include_words); ui.end_row();
+                ui.label("Exclude words"); ui.text_edit_singleline(&mut self.tools.np.exclude_words); ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.tools.np.name.trim().is_empty(), egui::Button::new("Save group")).clicked() { save = true; }
+                if icon_button(ui, ic::TAG, "Assign products", "Tags every shipment with the first group it matches.", self.tools.job.is_none()).clicked() { assign = true; }
+            });
+        });
+        if save {
+            let _ = self.db.save_product(&self.tools.np);
+            self.tools.np = Default::default();
+            self.tools.prods = self.db.list_products().unwrap_or_default();
+        }
+        if let Some(id) = del {
+            let _ = self.db.delete_product(id);
+            self.tools.prods = self.db.list_products().unwrap_or_default();
+            self.data_changed();
+        }
+        if assign {
+            self.tools.job = Some(jobs::spawn(&self.ctx, |db| Ok(format!("{} shipments tagged with a product group.", db.assign_products()?))));
         }
     }
 }

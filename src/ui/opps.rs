@@ -2,7 +2,7 @@
 use super::jobs::{self, Job};
 use super::widgets::*;
 use super::{theme::*, App};
-use crate::db::{Opp, PricePanel};
+use crate::db::{Opp, PricePanel, Product};
 use eframe::egui::{self, RichText};
 
 #[derive(Default)]
@@ -12,6 +12,8 @@ pub struct OppsState {
     pub err: Option<String>,
     pub loaded: bool,
     pub dirty: bool,
+    pub product: i64,
+    pub products: Vec<Product>,
 }
 
 impl App {
@@ -20,11 +22,22 @@ impl App {
         if (!self.opps.loaded || self.opps.dirty) && self.opps.job.is_none() {
             self.opps.loaded = true;
             self.opps.dirty = false;
-            self.opps.job = Some(jobs::spawn(&self.ctx, |db| Ok((db.opportunities(200)?, db.price_panel("", "")?))));
+            self.opps.products = self.db.list_products().unwrap_or_default();
+            let pid = self.opps.product;
+            self.opps.job = Some(jobs::spawn(&self.ctx, move |db| Ok((db.opportunities(200, pid)?, db.price_panel("", "", pid)?))));
         }
         heading(ui, "Opportunities");
         muted(ui, "Importers ranked for prospecting. The score (0-100) is a sorting aid, not a chance of winning the buyer.");
-        if self.opps.job.is_some() { ui.spinner(); }
+        ui.horizontal(|ui| {
+            let cur = self.opps.products.iter().find(|p| p.id == self.opps.product).map(|p| p.name.clone()).unwrap_or_else(|| "All products".into());
+            egui::ComboBox::from_id_salt("opp_prod").selected_text(cur).show_ui(ui, |ui| {
+                if ui.selectable_label(self.opps.product == 0, "All products").clicked() { self.opps.product = 0; self.opps.dirty = true; }
+                for p in self.opps.products.clone() {
+                    if ui.selectable_label(self.opps.product == p.id, &p.name).clicked() { self.opps.product = p.id; self.opps.dirty = true; }
+                }
+            });
+            if self.opps.job.is_some() { ui.spinner(); }
+        });
         if let Some(e) = &self.opps.err { ui.colored_label(WARN, e); }
         let mut open = None;
         let mut add = None;

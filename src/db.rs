@@ -1700,23 +1700,24 @@ pub fn quantile(sorted: &[f64], q: f64) -> f64 {
 
 impl Db {
     /// Price per kg statistics over visible, non-sample rows; `hs_prefix` empty = all, `incoterm` empty = all.
-    pub fn price_panel(&self, hs_prefix: &str, incoterm: &str) -> Result<PricePanel> {
+    pub fn price_panel(&self, hs_prefix: &str, incoterm: &str, product: i64) -> Result<PricePanel> {
         let mut st = self.conn.prepare(
             "SELECT pkg FROM records WHERE pkg>0 AND COALESCE(hidden,0)=0 AND COALESCE(is_sample,0)=0 AND COALESCE(price_flag,0)=0 \
-             AND COALESCE(hs_code,'') LIKE ?1 AND (?2='' OR incoterm=?2) ORDER BY pkg")?;
-        let v: Vec<f64> = st.query_map(params![format!("{hs_prefix}%"), incoterm], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+             AND COALESCE(hs_code,'') LIKE ?1 AND (?2='' OR incoterm=?2) AND (?3=0 OR product_id=?3) ORDER BY pkg")?;
+        let v: Vec<f64> = st.query_map(params![format!("{hs_prefix}%"), incoterm, product], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(PricePanel { n: v.len() as i64, min: v.first().copied().unwrap_or(0.0), p25: quantile(&v, 0.25), median: quantile(&v, 0.5), p75: quantile(&v, 0.75), max: v.last().copied().unwrap_or(0.0) })
     }
 
     /// Importers ranked for prospecting. Score = activity 25 + recency 20 + volume 15 + supplier opportunity 10 + relevance 30 (visible rows).
-    pub fn opportunities(&self, limit: usize) -> Result<Vec<Opp>> {
+    pub fn opportunities(&self, limit: usize, product: i64) -> Result<Vec<Opp>> {
         let mut st = self.conn.prepare(
             "SELECT COALESCE(c.merged_into,c.id) cid, COUNT(*), COUNT(DISTINCT r.exporter_co), SUM(COALESCE(r.kg,0)), SUM(COALESCE(r.amount,0)), MAX(r.trade_date), MAX(r.importer_country) \
              FROM records r JOIN companies c ON c.id=r.importer_co \
-             WHERE COALESCE(r.hidden,0)=0 AND COALESCE(r.is_sample,0)=0 AND c.is_unknown=0 AND c.is_forwarder=0 \
+             WHERE COALESCE(r.hidden,0)=0 AND COALESCE(r.is_sample,0)=0 AND c.is_unknown=0 AND c.is_forwarder=0 AND (?1=0 OR r.product_id=?1) \
              GROUP BY cid")?;
         let rows: Vec<(i64, i64, i64, f64, f64, String, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?.unwrap_or_default(), r.get::<_, Option<String>>(6)?.unwrap_or_default())))?
+            
+            .query_map([product], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?.unwrap_or_default(), r.get::<_, Option<String>>(6)?.unwrap_or_default())))?
             .collect::<rusqlite::Result<_>>()?;
         let today = chrono::Local::now().date_naive();
         let maxv = rows.iter().map(|r| r.4).fold(1.0_f64, f64::max);
@@ -1817,5 +1818,74 @@ mod crm_tests {
         let d = db.crm_data(None).unwrap();
         assert_eq!(d.today.len(), 1);
         assert!(d.today[0].overdue);
+    }
+}
+
+// ------------------------------------------------------------------ V3 product groups
+#[derive(Debug, Clone, Default)]
+pub struct Product { pub id: i64, pub name: String, pub hs_prefixes: String, pub include_words: String, pub exclude_words: String }
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(|c| c == ',' || c == ';').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect()
+}
+
+impl Db {
+    pub fn list_products(&self) -> Result<Vec<Product>> {
+        let mut st = self.conn.prepare("SELECT id, name, hs_prefixes, include_words, exclude_words FROM products ORDER BY name")?;
+        let v = st.query_map([], |r| Ok(Product { id: r.get(0)?, name: r.get(1)?, hs_prefixes: r.get(2)?, include_words: r.get(3)?, exclude_words: r.get(4)? }))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+    pub fn save_product(&self, p: &Product) -> Result<()> {
+        self.conn.execute("INSERT INTO products(name, hs_prefixes, include_words, exclude_words) VALUES(?1,?2,?3,?4) \
+            ON CONFLICT(name) DO UPDATE SET hs_prefixes=?2, include_words=?3, exclude_words=?4", params![p.name.trim(), p.hs_prefixes, p.include_words, p.exclude_words])?;
+        Ok(())
+    }
+    pub fn delete_product(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE records SET product_id=0 WHERE product_id=?1", [id])?;
+        self.conn.execute("DELETE FROM products WHERE id=?1", [id])?;
+        Ok(())
+    }
+    /// Tags every row with the first product it matches: HS prefix (if given) AND an include word (if given), and no exclude word.
+    pub fn assign_products(&self) -> Result<usize> {
+        let prods = self.list_products()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE records SET product_id=0 WHERE product_id<>0", [])?;
+        let rows: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare("SELECT id, COALESCE(hs_code,''), UPPER(COALESCE(detail,'')) FROM records")?;
+            let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            v
+        };
+        let defs: Vec<(i64, Vec<String>, Vec<String>, Vec<String>)> = prods.iter().map(|p| (p.id, split_list(&p.hs_prefixes), split_list(&p.include_words), split_list(&p.exclude_words))).collect();
+        let mut n = 0;
+        for (id, hs, text) in rows {
+            for (pid, pre, inc, exc) in &defs {
+                let hs_ok = pre.is_empty() || pre.iter().any(|x| hs.starts_with(&x.to_lowercase()) || hs.starts_with(x));
+                let inc_ok = inc.is_empty() || inc.iter().any(|w| text.contains(w));
+                let exc_ok = !exc.iter().any(|w| text.contains(w));
+                if (!pre.is_empty() || !inc.is_empty()) && hs_ok && inc_ok && exc_ok {
+                    tx.execute("UPDATE records SET product_id=?1 WHERE id=?2", params![pid, id])?;
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+    #[test]
+    fn product_groups_assign() {
+        let db = Db::open_memory().unwrap();
+        db.conn.execute_batch("INSERT INTO searches(created_at,trade_type,params_json,status) VALUES('x','Import','{}','done');
+          INSERT INTO records(search_id,hs_code,detail) VALUES(1,'29181400','CITRIC ACID'),(1,'64041100','EGG SHELL SPORTS SHOE'),(1,'2918','citric acid in drums');").unwrap();
+        db.save_product(&Product { id: 0, name: "Citric acid".into(), hs_prefixes: "2918".into(), include_words: "CITRIC".into(), exclude_words: "SHOE".into() }).unwrap();
+        assert_eq!(db.assign_products().unwrap(), 2);
+        let pid = db.list_products().unwrap()[0].id;
+        let tagged: i64 = db.conn.query_row("SELECT COUNT(*) FROM records WHERE product_id=?1", [pid], |r| r.get(0)).unwrap();
+        assert_eq!(tagged, 2);
     }
 }
