@@ -6,6 +6,7 @@ pub mod jobs;
 mod offline;
 mod settings_view;
 mod tools;
+mod opps;
 pub mod theme;
 pub mod widgets;
 
@@ -28,6 +29,7 @@ pub enum Page {
     Compare,
     Cleanup,
     Leads,
+    Opps,
     Settings,
 }
 
@@ -47,6 +49,7 @@ pub struct App {
     pub compare: analysis::CompareState,
     pub set: settings_view::SettingsState,
     pub tools: tools::ToolsState,
+    pub opps: opps::OppsState,
     pub palette_open: bool,
     pub palette_q: String,
 }
@@ -71,8 +74,7 @@ impl App {
             "settings" => Page::Settings,
             "cleanup" => Page::Cleanup,
             "leads" => Page::Leads,
-            "cleanup" => Page::Cleanup,
-            "leads" => Page::Leads,
+            "opps" => Page::Opps,
             _ => Page::Dashboard,
         };
         let mut companies: companies::CompaniesState = Default::default();
@@ -100,6 +102,7 @@ impl App {
             compare: Default::default(),
             set: Default::default(),
             tools: Default::default(),
+            opps: Default::default(),
             palette_open: false,
             palette_q: String::new(),
         }
@@ -134,6 +137,7 @@ impl App {
     /// Call after data changed (new rows, merges, sample rules ...).
     pub fn data_changed(&mut self) {
         self.dash.dirty = true;
+        self.opps.dirty = true;
         self.companies.list_dirty = true;
         self.companies.detail_dirty = true;
         self.merges.dirty = true;
@@ -155,6 +159,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
         &[
             (Page::Dashboard, regular::HOUSE, "Dashboard"),
             (Page::Offline, regular::MAGNIFYING_GLASS, "Offline search"),
+            (Page::Opps, regular::TARGET, "Opportunities"),
             (Page::Product, regular::PACKAGE, "Product"),
             (Page::Country, regular::GLOBE, "Country"),
         ],
@@ -326,6 +331,7 @@ impl eframe::App for App {
                 Page::Compare => self.show_compare(ui),
                 Page::Cleanup => self.show_cleanup(ui),
                 Page::Leads => self.show_leads(ui),
+                Page::Opps => self.show_opps(ui),
                 Page::Settings => self.show_settings(ui),
             });
 

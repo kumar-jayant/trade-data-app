@@ -1676,3 +1676,68 @@ mod v3_tests {
         assert_eq!(kg, 0.0);
     }
 }
+
+// ------------------------------------------------------------------ V3 intelligence
+#[derive(Debug, Clone, Default)]
+pub struct PricePanel { pub n: i64, pub min: f64, pub p25: f64, pub median: f64, pub p75: f64, pub max: f64 }
+impl PricePanel {
+    /// Low / Medium / High from the number of priced shipments.
+    pub fn confidence(&self) -> &'static str { if self.n >= 30 { "High" } else if self.n >= 8 { "Medium" } else { "Low" } }
+}
+
+#[derive(Debug, Clone)]
+pub struct Opp {
+    pub id: i64, pub name: String, pub country: String, pub shipments: i64, pub suppliers: i64,
+    pub kg: f64, pub value: f64, pub last: String, pub score: i64, pub reason: String,
+}
+
+pub fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() { return 0.0; }
+    let pos = q * (sorted.len() - 1) as f64;
+    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+}
+
+impl Db {
+    /// Price per kg statistics over visible, non-sample rows; `hs_prefix` empty = all, `incoterm` empty = all.
+    pub fn price_panel(&self, hs_prefix: &str, incoterm: &str) -> Result<PricePanel> {
+        let mut st = self.conn.prepare(
+            "SELECT pkg FROM records WHERE pkg>0 AND COALESCE(hidden,0)=0 AND COALESCE(is_sample,0)=0 AND COALESCE(price_flag,0)=0 \
+             AND COALESCE(hs_code,'') LIKE ?1 AND (?2='' OR incoterm=?2) ORDER BY pkg")?;
+        let v: Vec<f64> = st.query_map(params![format!("{hs_prefix}%"), incoterm], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(PricePanel { n: v.len() as i64, min: v.first().copied().unwrap_or(0.0), p25: quantile(&v, 0.25), median: quantile(&v, 0.5), p75: quantile(&v, 0.75), max: v.last().copied().unwrap_or(0.0) })
+    }
+
+    /// Importers ranked for prospecting. Score = activity 25 + recency 20 + volume 15 + supplier opportunity 10 + relevance 30 (visible rows).
+    pub fn opportunities(&self, limit: usize) -> Result<Vec<Opp>> {
+        let mut st = self.conn.prepare(
+            "SELECT COALESCE(c.merged_into,c.id) cid, COUNT(*), COUNT(DISTINCT r.exporter_co), SUM(COALESCE(r.kg,0)), SUM(COALESCE(r.amount,0)), MAX(r.trade_date), MAX(r.importer_country) \
+             FROM records r JOIN companies c ON c.id=r.importer_co \
+             WHERE COALESCE(r.hidden,0)=0 AND COALESCE(r.is_sample,0)=0 AND c.is_unknown=0 AND c.is_forwarder=0 \
+             GROUP BY cid")?;
+        let rows: Vec<(i64, i64, i64, f64, f64, String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?.unwrap_or_default(), r.get::<_, Option<String>>(6)?.unwrap_or_default())))?
+            .collect::<rusqlite::Result<_>>()?;
+        let today = chrono::Local::now().date_naive();
+        let maxv = rows.iter().map(|r| r.4).fold(1.0_f64, f64::max);
+        let mut out = Vec::new();
+        for (id, n, sup, kg, val, last, country) in rows {
+            let days = chrono::NaiveDate::parse_from_str(&last, "%Y-%m-%d").map(|d| (today - d).num_days()).unwrap_or(9999);
+            let act = ((n as f64) / 10.0).min(1.0);
+            let rec = if days <= 30 { 1.0 } else if days <= 90 { 0.6 } else if days <= 180 { 0.3 } else { 0.0 };
+            let vol = if val > 0.0 { ((val + 1.0).ln() / (maxv + 1.0).ln()).min(1.0) } else { 0.0 };
+            let so = if sup >= 3 { 1.0 } else if sup == 2 { 0.7 } else { 0.3 };
+            let score = (30.0 + 25.0 * act + 20.0 * rec + 15.0 * vol + 10.0 * so).round() as i64;
+            let mut why = Vec::new();
+            if n >= 3 { why.push(format!("{n} repeat shipments")); } else if n == 1 { why.push("single shipment so far".to_string()); }
+            if days <= 30 { why.push("shipped in the last 30 days".into()); } else if days > 180 { why.push("no shipment for 6+ months".into()); }
+            if sup >= 2 { why.push(format!("buys from {sup} suppliers")); }
+            if val >= maxv * 0.3 { why.push("high recorded value".into()); }
+            let name: String = self.conn.query_row("SELECT name FROM companies WHERE id=?1", [id], |r| r.get(0)).unwrap_or_default();
+            out.push(Opp { id, name, country, shipments: n, suppliers: sup, kg, value: val, last, score, reason: why.join(", ") });
+        }
+        out.sort_by(|a, b| b.score.cmp(&a.score).then(b.value.partial_cmp(&a.value).unwrap()));
+        out.truncate(limit);
+        Ok(out)
+    }
+}
