@@ -90,6 +90,22 @@ impl App {
                                 }
                                 if ui.button("Open profile").clicked() { open = Some(l.id); }
                             });
+                            if let Some(p) = &d.profile {
+                                accordion(ui, "Buyer intelligence", true, |ui| {
+                                    ui.label(format!("{} shipments  |  first {}  |  last {}", int(p.shipments), p.first, p.last));
+                                    ui.label(format!("Total {}  |  value {}  |  average shipment {}", weight(p.kg), money(p.value), if p.avg_kg > 0.0 { weight(p.avg_kg) } else { "n/a".into() }));
+                                    if p.median_pkg > 0.0 {
+                                        let rel = if p.market_pkg > 0.0 { format!("  ({:+.0}% vs market median {})", (p.median_pkg / p.market_pkg - 1.0) * 100.0, price(p.market_pkg)) } else { String::new() };
+                                        ui.label(format!("Median price paid {} per kg{}", price(p.median_pkg), rel));
+                                    }
+                                    if !p.hs.is_empty() { ui.label(format!("HS groups: {}", p.hs.iter().map(|(h, n)| format!("{h} ({n})")).collect::<Vec<_>>().join(", "))); }
+                                    if !p.ports.is_empty() { ui.label(format!("Ports: {}", p.ports.iter().map(|(h, n)| format!("{h} ({n})")).collect::<Vec<_>>().join(", "))); }
+                                    ui.label(RichText::new("Suppliers").strong());
+                                    for s in &p.suppliers {
+                                        ui.label(RichText::new(format!("{}  {}  |  {} shipments  |  {}  |  last {}", s.name, s.country, s.shipments, s.status, s.last)).size(13.0).color(MUTED));
+                                    }
+                                });
+                            }
                             for (at, kind, text) in &d.timeline {
                                 ui.label(RichText::new(format!("{at}   {kind}   {text}")).size(13.0).color(MUTED));
                             }

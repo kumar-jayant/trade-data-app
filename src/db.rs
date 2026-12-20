@@ -1752,7 +1752,7 @@ pub struct CrmLead { pub id: i64, pub name: String, pub status: String, pub next
 #[derive(Debug, Clone)]
 pub struct TodayItem { pub task_id: i64, pub company_id: i64, pub name: String, pub due: String, pub note: String, pub overdue: bool }
 #[derive(Debug, Clone, Default)]
-pub struct CrmData { pub leads: Vec<CrmLead>, pub today: Vec<TodayItem>, pub not_contacted: Vec<(i64, String)>, pub timeline: Vec<(String, String, String)> }
+pub struct CrmData { pub profile: Option<BuyerProfile>, pub leads: Vec<CrmLead>, pub today: Vec<TodayItem>, pub not_contacted: Vec<(i64, String)>, pub timeline: Vec<(String, String, String)> }
 
 impl Db {
     pub fn log_activity(&self, company: i64, kind: &str, text: &str) -> Result<()> {
@@ -1794,9 +1794,47 @@ impl Db {
         d.not_contacted = d.leads.iter().filter(|l| l.status == "New prospect" && l.next_due.is_empty()).map(|l| (l.id, l.name.clone())).collect();
         if let Some(id) = selected {
             let mut st = self.conn.prepare("SELECT at, kind, text FROM activities WHERE company_id=?1 ORDER BY id DESC LIMIT 100")?;
+            d.profile = self.buyer_profile(id).ok();
             d.timeline = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         }
         Ok(d)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SupplierRow { pub name: String, pub country: String, pub shipments: i64, pub first: String, pub last: String, pub status: &'static str }
+#[derive(Debug, Clone, Default)]
+pub struct BuyerProfile {
+    pub shipments: i64, pub first: String, pub last: String, pub kg: f64, pub value: f64, pub avg_kg: f64,
+    pub median_pkg: f64, pub market_pkg: f64, pub suppliers: Vec<SupplierRow>, pub hs: Vec<(String, i64)>, pub ports: Vec<(String, i64)>,
+}
+
+impl Db {
+    pub fn buyer_profile(&self, company: i64) -> Result<BuyerProfile> {
+        let base = "FROM records r JOIN companies c ON c.id=r.importer_co WHERE COALESCE(c.merged_into,c.id)=?1 AND COALESCE(r.hidden,0)=0 AND COALESCE(r.is_sample,0)=0";
+        let mut p = BuyerProfile::default();
+        let (n, first, last, kg, val): (i64, Option<String>, Option<String>, f64, f64) = self.conn.query_row(
+            &format!("SELECT COUNT(*), MIN(r.trade_date), MAX(r.trade_date), COALESCE(SUM(r.kg),0), COALESCE(SUM(r.amount),0) {base}"), [company], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        p.shipments = n; p.first = first.unwrap_or_default(); p.last = last.unwrap_or_default(); p.kg = kg; p.value = val;
+        let wn: i64 = self.conn.query_row(&format!("SELECT COUNT(*) {base} AND r.kg>0"), [company], |r| r.get(0))?;
+        p.avg_kg = if wn > 0 { kg / wn as f64 } else { 0.0 };
+        let mut st = self.conn.prepare(&format!("SELECT r.pkg {base} AND r.pkg>0 ORDER BY r.pkg"))?;
+        let v: Vec<f64> = st.query_map([company], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        p.median_pkg = quantile(&v, 0.5);
+        p.market_pkg = self.price_panel("", "", 0)?.median;
+        let today = chrono::Local::now().date_naive();
+        let mut st = self.conn.prepare(&format!("SELECT MAX(r.exporter), MAX(r.exporter_country), COUNT(*), MIN(r.trade_date), MAX(r.trade_date) {base} GROUP BY r.exporter_co ORDER BY COUNT(*) DESC LIMIT 12"))?;
+        p.suppliers = st.query_map([company], |r| {
+            let (first, last): (String, String) = (r.get::<_, Option<String>>(3)?.unwrap_or_default(), r.get::<_, Option<String>>(4)?.unwrap_or_default());
+            let age = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| (today - d).num_days()).unwrap_or(9999);
+            let status = if age(&first) <= 90 { "new supplier" } else if age(&last) > 120 { "stopped buying" } else { "active" };
+            Ok(SupplierRow { name: r.get::<_, Option<String>>(0)?.unwrap_or_default(), country: r.get::<_, Option<String>>(1)?.unwrap_or_default(), shipments: r.get(2)?, first, last, status })
+        })?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare(&format!("SELECT substr(COALESCE(r.hs_code,''),1,4), COUNT(*) {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 5"))?;
+        p.hs = st.query_map([company], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare(&format!("SELECT COALESCE(r.local_port,'N/A'), COUNT(*) {base} AND COALESCE(r.local_port,'N/A') NOT IN ('N/A','') GROUP BY 1 ORDER BY 2 DESC LIMIT 3"))?;
+        p.ports = st.query_map([company], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(p)
     }
 }
 
@@ -1811,6 +1849,7 @@ mod crm_tests {
         db.add_to_crm(1).unwrap(); // idempotent
         db.quick_action(1, "Sent email", 3).unwrap();
         let d = db.crm_data(Some(1)).unwrap();
+        assert_eq!(d.profile.as_ref().unwrap().shipments, 0);
         assert_eq!(d.leads.len(), 1);
         assert_eq!(d.timeline.len(), 2);
         assert!(d.today.is_empty()); // due in 3 days

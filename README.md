@@ -61,3 +61,13 @@ of the website's page and tested against that copy and a mock. They have **not**
 logged-in site. If the site changes its form or table, edit `fill.js` (put a copy in the data folder to override
 the built-in one) - no recompiling needed. Use the data only as your account's terms of use allow, with the
 built-in pauses, and without trying to bypass captchas.
+
+## Version 3 (trade intelligence + CRM)
+
+- **Safe upgrade:** the first launch copies your database to `backup_pre_v3_<time>.sqlite` next to it. New tables and columns are additive.
+- **Clean up:** icon toolbar (hover for the label). Normalise units, fill price per kg, fill Incoterm and flag price outliers show a preview and can be undone; the others apply directly.
+- **Product groups:** name + HS prefixes + words + exclude words. Press "Assign products", then filter Opportunities and prices by product.
+- **Opportunities:** importers ranked 0-100 (relevance 30, activity 25, recency 20, volume 15, supplier opportunity 10) with a one-line reason, plus a price panel (median, quartiles, confidence). The score is a sorting aid, not a probability.
+- **CRM:** "+" on a buyer adds a lead. 12 statuses, quick actions (called, emailed, reply, quotation, meeting), follow-ups, a Today box, a timeline and a buyer-intelligence panel (suppliers, price vs market median, ports).
+- **Not yet:** email helper, contact people screen, country/product price panels, step-based home page, "confirm all" for fuzzy merges.
+- Prices are observed customs unit values, not supplier quotations. All figures cover only the records you collected.

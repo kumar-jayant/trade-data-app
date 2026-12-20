@@ -14,4 +14,9 @@ fn main() {
     for o in db.opportunities(5, 0).unwrap() {
         println!("{} | {} | n={} sup={} | {}", o.score, o.name, o.shipments, o.suppliers, o.reason);
     }
+    if let Some(o) = db.opportunities(1, 0).unwrap().first() {
+        let b = db.buyer_profile(o.id).unwrap();
+        println!("profile {}: n={} {}..{} kg={:.0} avg={:.0} med={:.2} mkt={:.2}", o.name, b.shipments, b.first, b.last, b.kg, b.avg_kg, b.median_pkg, b.market_pkg);
+        for s in b.suppliers.iter().take(3) { println!("  {} {} {} {}", s.name, s.country, s.shipments, s.status); }
+    }
 }
