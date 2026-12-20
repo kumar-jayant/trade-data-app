@@ -1752,7 +1752,7 @@ pub struct CrmLead { pub id: i64, pub name: String, pub status: String, pub next
 #[derive(Debug, Clone)]
 pub struct TodayItem { pub task_id: i64, pub company_id: i64, pub name: String, pub due: String, pub note: String, pub overdue: bool }
 #[derive(Debug, Clone, Default)]
-pub struct CrmData { pub profile: Option<BuyerProfile>, pub leads: Vec<CrmLead>, pub today: Vec<TodayItem>, pub not_contacted: Vec<(i64, String)>, pub timeline: Vec<(String, String, String)> }
+pub struct CrmData { pub people: Vec<Person>, pub templates: Vec<Template>, pub profile: Option<BuyerProfile>, pub leads: Vec<CrmLead>, pub today: Vec<TodayItem>, pub not_contacted: Vec<(i64, String)>, pub timeline: Vec<(String, String, String)> }
 
 impl Db {
     pub fn log_activity(&self, company: i64, kind: &str, text: &str) -> Result<()> {
@@ -1795,10 +1795,48 @@ impl Db {
         if let Some(id) = selected {
             let mut st = self.conn.prepare("SELECT at, kind, text FROM activities WHERE company_id=?1 ORDER BY id DESC LIMIT 100")?;
             d.profile = self.buyer_profile(id).ok();
+            d.people = self.list_people(id)?;
+            d.templates = self.list_templates()?;
             d.timeline = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         }
         Ok(d)
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Person { pub id: i64, pub name: String, pub role: String, pub email: String, pub phone: String }
+#[derive(Debug, Clone, Default)]
+pub struct Template { pub id: i64, pub name: String, pub subject: String, pub body: String }
+
+impl Db {
+    pub fn list_people(&self, company: i64) -> Result<Vec<Person>> {
+        let mut st = self.conn.prepare("SELECT id, name, role, email, phone FROM people WHERE company_id=?1 ORDER BY id")?;
+        let v = st.query_map([company], |r| Ok(Person { id: r.get(0)?, name: r.get(1)?, role: r.get(2)?, email: r.get(3)?, phone: r.get(4)? }))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+    pub fn add_person(&self, company: i64, p: &Person) -> Result<()> {
+        self.conn.execute("INSERT INTO people(company_id,name,role,email,phone) VALUES(?1,?2,?3,?4,?5)", params![company, p.name.trim(), p.role.trim(), p.email.trim(), p.phone.trim()])?;
+        self.log_activity(company, "Contact added", p.name.trim())
+    }
+    pub fn delete_person(&self, id: i64) -> Result<()> { self.conn.execute("DELETE FROM people WHERE id=?1", [id])?; Ok(()) }
+    pub fn list_templates(&self) -> Result<Vec<Template>> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM email_templates", [], |r| r.get(0))?;
+        if n == 0 {
+            self.conn.execute("INSERT INTO email_templates(name,subject,body) VALUES('Introduction','Business introduction - {company}', 'Dear {contact},\n\nGood day.\n\nWe came across {company}''s import activity and would like to introduce our export capabilities.\n\nWe would appreciate the opportunity to understand your current purchasing requirements.\n\nBest regards')", [])?;
+        }
+        let mut st = self.conn.prepare("SELECT id, name, subject, body FROM email_templates ORDER BY id")?;
+        let v = st.query_map([], |r| Ok(Template { id: r.get(0)?, name: r.get(1)?, subject: r.get(2)?, body: r.get(3)? }))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+}
+
+pub fn pct_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect()
+}
+/// mailto: link with {company} and {contact} filled in.
+pub fn mailto(t: &Template, company: &str, contact: &str, to: &str) -> String {
+    let f = |s: &str| s.replace("{company}", company).replace("{contact}", if contact.is_empty() { "Sir/Madam" } else { contact });
+    format!("mailto:{}?subject={}&body={}", pct_encode(to.trim()).replace("%40", "@"), pct_encode(&f(&t.subject)), pct_encode(&f(&t.body)))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1835,6 +1873,19 @@ impl Db {
         let mut st = self.conn.prepare(&format!("SELECT COALESCE(r.local_port,'N/A'), COUNT(*) {base} AND COALESCE(r.local_port,'N/A') NOT IN ('N/A','') GROUP BY 1 ORDER BY 2 DESC LIMIT 3"))?;
         p.ports = st.query_map([company], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod mail_tests {
+    use super::*;
+    #[test]
+    fn mailto_fills_placeholders() {
+        let db = Db::open_memory().unwrap();
+        let t = db.list_templates().unwrap();
+        assert_eq!(t.len(), 1);
+        let u = mailto(&t[0], "ABC LLC", "", "a@b.com");
+        assert!(u.starts_with("mailto:a@b.com?subject=Business%20introduction%20-%20ABC%20LLC&body=Dear%20Sir%2FMadam"));
     }
 }
 

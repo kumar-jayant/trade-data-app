@@ -15,9 +15,11 @@ pub struct CrmState {
     pub sel: Option<i64>,
     pub dirty: bool,
     pub loaded: bool,
+    pub np: crate::db::Person,
+    pub tmpl: usize,
 }
 
-pub enum Act { Add(i64), Status(i64, String), Quick(i64, &'static str, i64), Done(i64) }
+pub enum Act { AddPerson(i64, crate::db::Person), DelPerson(i64), Email(i64), Add(i64), Status(i64, String), Quick(i64, &'static str, i64), Done(i64) }
 
 impl App {
     pub fn crm_do(&mut self, a: Act) {
@@ -27,6 +29,9 @@ impl App {
                 Act::Status(id, s) => db.set_status(id, &s)?,
                 Act::Quick(id, k, d) => db.quick_action(id, k, d)?,
                 Act::Done(t) => db.finish_task(t)?,
+                Act::AddPerson(c, p) => db.add_person(c, &p)?,
+                Act::DelPerson(i) => db.delete_person(i)?,
+                Act::Email(c) => db.quick_action(c, "Email opened in mail app", 3)?,
             }
             Ok(())
         }));
@@ -89,6 +94,40 @@ impl App {
                                     if icon_button(ui, ic::CALENDAR_PLUS, label, "Replaces the open follow-up.", true).clicked() { acts.push(Act::Quick(l.id, "Follow-up set", d)); }
                                 }
                                 if ui.button("Open profile").clicked() { open = Some(l.id); }
+                            });
+                            accordion(ui, "People and email", true, |ui| {
+                                for p in &d.people {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&p.name).strong());
+                                        ui.label(RichText::new(format!("{}  {}  {}", p.role, p.email, p.phone)).color(MUTED).size(13.0));
+                                        if icon_button(ui, ic::TRASH, "Delete contact", "Removes this person from the company.", true).clicked() { acts.push(Act::DelPerson(p.id)); }
+                                    });
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut self.crm.np.name).hint_text("Name").desired_width(120.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.crm.np.role).hint_text("Role").desired_width(100.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.crm.np.email).hint_text("Email").desired_width(170.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.crm.np.phone).hint_text("Phone").desired_width(110.0));
+                                    if icon_button(ui, ic::USER_PLUS, "Add contact person", "Saves this person under the company.", !self.crm.np.name.trim().is_empty()).clicked() {
+                                        acts.push(Act::AddPerson(l.id, std::mem::take(&mut self.crm.np)));
+                                    }
+                                });
+                                if let Some(t) = d.templates.get(self.crm.tmpl.min(d.templates.len().saturating_sub(1))) {
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt("tmpl").selected_text(&t.name).show_ui(ui, |ui| {
+                                            for (i, x) in d.templates.iter().enumerate() { if ui.selectable_label(self.crm.tmpl == i, &x.name).clicked() { self.crm.tmpl = i; } }
+                                        });
+                                        let who = d.people.iter().find(|p| !p.email.is_empty());
+                                        let tip = if who.is_some() { "Opens a pre-filled email in your mail app. You review and press Send there. The app logs it and sets a 3-day follow-up." } else { "Add a contact person with an email first." };
+                                        if icon_button(ui, ic::PAPER_PLANE_TILT, "Compose email", tip, who.is_some()).clicked() {
+                                            if let Some(w) = who {
+                                                let url = crate::db::mailto(t, &l.name, &w.name, &w.email);
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                                acts.push(Act::Email(l.id));
+                                            }
+                                        }
+                                    });
+                                }
                             });
                             if let Some(p) = &d.profile {
                                 accordion(ui, "Buyer intelligence", true, |ui| {
