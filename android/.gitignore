@@ -1,0 +1,7 @@
+.gradle/
+build/
+.idea/
+local.properties
+google-services.json
+*.jks
+*.keystore
