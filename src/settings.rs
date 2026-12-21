@@ -6,6 +6,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Settings {
     /// Search page of the trade-data website.
+    pub alert_volume: u8,
     pub base_url: String,
     /// A record with a reported amount below this (USD) is tagged as a sample.
     pub amount_threshold: f64,
@@ -33,6 +34,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            alert_volume: 65,
             base_url: "https://www.bloominglobal.com/search-transaction-data".into(),
             amount_threshold: 50.0,
             weight_threshold: 5.0,

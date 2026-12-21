@@ -126,6 +126,7 @@ impl App {
                 }
             }
         }
+        if restore && (self.pair.enabled() || self.collect.running()) { self.toast("Disconnect sync and stop collection before restore."); return; }
         if restore {
             if let Some(path) = rfd::FileDialog::new().add_filter("SQLite", &["sqlite", "db"]).pick_file() {
                 match self.restore_from(&path) {
@@ -140,21 +141,30 @@ impl App {
     }
 
     fn restore_from(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
-        // make sure it opens as a valid database first
+        anyhow::ensure!(path.canonicalize()? != db_path().canonicalize()?, "Choose a backup, not the open database");
+        let pre=data_dir().join(format!("backup_before_restore_{}.sqlite",chrono::Local::now().format("%Y%m%d_%H%M%S_%f")));
+        self.db.backup_to(&pre)?;
+        // Validate and migrate only a staging copy. Keep the source backup unchanged.
+        let stage=data_dir().join(format!("restore-{}.stage",std::process::id()));
+        let source=rusqlite::Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        anyhow::ensure!(source.query_row("PRAGMA quick_check",[],|r|r.get::<_,String>(0))?=="ok","Backup failed integrity check");
+        source.prepare("SELECT raw_json FROM records LIMIT 1")?;
+        if stage.exists(){std::fs::remove_file(&stage)?;}
+        source.execute("VACUUM INTO ?1",[stage.to_string_lossy().as_ref()])?;
+        drop(source);
         {
-            let test = Db::open(path)?;
+            let test = Db::open(&stage)?;
             test.overview()?;
         }
-        let target = db_path();
-        let tmp = Db::open_memory()?;
-        let old = std::mem::replace(&mut self.db, tmp);
-        drop(old);
-        for ext in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", target.display(), ext));
+        let src=rusqlite::Connection::open(&stage)?;
+        {
+            let backup=rusqlite::backup::Backup::new(&src,&mut self.db.conn)?;
+            backup.run_to_completion(128,std::time::Duration::from_millis(20),None)?;
         }
-        let res = std::fs::copy(path, &target);
-        self.db = Db::open(&target)?;
-        res?;
+        drop(src);
+        let _=std::fs::remove_file(stage);
+        self.crm=Default::default();
+        self.collect.searches_dirty=true;
         Ok(())
     }
 }

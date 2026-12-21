@@ -6,7 +6,38 @@ use eframe::egui::{self, RichText};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
+// A short generated WAV avoids a runtime audio dependency or external files.
+pub fn alert(volume: u8) {
+    #[cfg(windows)]
+    if volume > 0 {
+        std::thread::spawn(move || {
+            #[link(name="winmm")]
+            extern "system" { fn PlaySoundW(data: *const u8, module: usize, flags: u32) -> i32; }
+            let mut wave = Vec::from(&b"RIFF"[..]);
+            wave.extend(4036u32.to_le_bytes());
+            wave.extend(b"WAVEfmt ");
+            wave.extend(16u32.to_le_bytes());
+            wave.extend([1,0,1,0]);
+            wave.extend(8000u32.to_le_bytes());
+            wave.extend(8000u32.to_le_bytes());
+            wave.extend([1,0,8,0]);
+            wave.extend(b"data");
+            wave.extend(4000u32.to_le_bytes());
+            for i in 0..4000 {
+                let level = if (1500..2000).contains(&i) { 0.0 } else { volume.min(100) as f32 };
+                wave.push((128.0 + level * (i as f32 * 0.69).sin()) as u8);
+            }
+            // SND_MEMORY | SND_SYNC. The buffer stays alive through playback.
+            unsafe { PlaySoundW(wave.as_ptr(), 0, 4); }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = volume;
+}
+
 pub struct RunState {
+    pub started: std::time::Instant,
+    pub initial: u32,
     pub tx: Sender<Cmd>,
     pub rx: Receiver<Event>,
     pub search_id: i64,
@@ -17,6 +48,8 @@ pub struct RunState {
 }
 
 pub struct CollectState {
+    pub manual: Option<Receiver<String>>,
+    pub status: String,
     pub params: SearchParams,
     pub run: Option<RunState>,
     pub logs: Vec<String>,
@@ -34,7 +67,7 @@ impl CollectState {
             date_to: today.format("%Y-%m-%d").to_string(),
             ..Default::default()
         };
-        CollectState { params, run: None, logs: vec![], searches: vec![], searches_dirty: true, result: None }
+        CollectState { manual: None, status:"Idle".into(), params, run: None, logs: vec![], searches: vec![], searches_dirty: true, result: None }
     }
 
     pub fn running(&self) -> bool {
@@ -45,19 +78,28 @@ impl CollectState {
 impl App {
     /// Drains events from the scraper thread.
     pub fn poll_collect(&mut self) {
+        if let Some(rx) = &self.collect.manual {
+            if let Ok(msg) = rx.try_recv() { self.collect.manual = None; self.toast(msg); }
+        }
         let mut finished: Option<(bool, String)> = None;
         if let Some(run) = &mut self.collect.run {
             while let Ok(ev) = run.rx.try_recv() {
                 match ev {
-                    Event::Log(l) => self.collect.logs.push(l),
+                    Event::Log(l) => {
+                        if l.starts_with("Verification complete") { run.prompt = None; self.collect.status = "Collecting".into(); }
+                        self.collect.logs.push(l);
+                    },
                     Event::Progress { search_id, page, total, rows } => {
                         run.search_id = search_id;
+                        self.collect.status = format!("Page {page} of {total}");
                         run.page = page;
                         run.total = total;
                         run.rows = rows;
                         run.prompt = None;
                     }
                     Event::NeedUser(m) => {
+                        alert(self.settings.alert_volume);
+                        self.collect.status = if m.contains("CAPTCHA") { "CAPTCHA" } else { "Paused" }.into();
                         self.collect.logs.push(format!("Paused: {m}"));
                         run.prompt = Some(m);
                     }
@@ -69,6 +111,8 @@ impl App {
             }
         }
         if let Some((ok, msg)) = finished {
+            self.collect.status = if ok { "Finished" } else if msg == "stopped" { "Stopped" } else { "Error" }.into();
+            if !ok && msg != "stopped" { alert(self.settings.alert_volume); }
             self.collect.logs.push(msg.clone());
             self.collect.run = None;
             self.collect.result = Some((ok, msg.clone()));
@@ -84,7 +128,8 @@ impl App {
         let repaint_ctx = self.ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
         scraper::start(params, resume, self.settings.clone(), etx, crx, repaint);
-        self.collect.run = Some(RunState { tx: ctx_tx, rx: erx, search_id: resume.map(|r| r.0).unwrap_or(0), page: 0, total: 0, rows: 0, prompt: None });
+        self.collect.run = Some(RunState { started: std::time::Instant::now(), initial: resume.map(|x|x.1).unwrap_or(0), tx: ctx_tx, rx: erx, search_id: resume.map(|r| r.0).unwrap_or(0), page: 0, total: 0, rows: 0, prompt: None });
+        self.collect.status = "Collecting".into();
         self.collect.logs.clear();
         self.collect.result = None;
     }
@@ -98,7 +143,23 @@ impl App {
         muted(ui, "Fill the fields below. The app opens a browser window, searches the website for you and saves every result page.");
         ui.add_space(6.0);
 
-        let running = self.collect.running();
+        let running = self.collect.running() || self.collect.manual.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!running, egui::Button::new("Launch Chromium")).clicked() {
+                let (tx,rx) = std::sync::mpsc::channel();
+                self.collect.manual = Some(rx);
+                let settings = self.settings.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let msg = scraper::manual(settings).map(|_| "Chromium closed".to_string()).unwrap_or_else(|e| e.to_string());
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                });
+            }
+            if self.collect.manual.is_some() { ui.label("Close Chromium before starting collection."); }
+            if ui.add(egui::Slider::new(&mut self.settings.alert_volume,0..=100).text("Alert volume")).changed() { self.settings.save(); }
+            if ui.button("Test sound").clicked() { alert(self.settings.alert_volume); }
+        });
         let mut start = false;
         card(ui, "New search", |ui| {
             ui.add_enabled_ui(!running, |ui| {
@@ -115,7 +176,6 @@ impl App {
                     ui.end_row();
                     ui.label("HS code");
                     ui.add(egui::TextEdit::singleline(&mut p.hs_code).hint_text("digits only, several separated by commas").desired_width(w));
-                    p.hs_code.retain(|c| c.is_ascii_digit() || c == ',' || c == ' ');
                     ui.end_row();
                 });
                 egui::CollapsingHeader::new(RichText::new("More filters: importer, exporter, countries, dates").strong()).show(ui, |ui| {
@@ -169,7 +229,10 @@ impl App {
             ui.add_space(8.0);
             card(ui, "Running", |ui| {
                 if run.total > 0 {
-                    ui.add(egui::ProgressBar::new(run.page as f32 / run.total as f32).text(format!("Page {} of {}  |  {} rows saved", run.page, run.total, int(run.rows))));
+                    let target = if self.settings.max_pages == 0 { run.total } else { run.total.min(self.settings.max_pages) };
+                    let eta = run.started.elapsed().as_secs_f64() / run.page.saturating_sub(run.initial).max(1) as f64 * target.saturating_sub(run.page) as f64;
+                    ui.label(format!("Collecting through page {target}   •   Estimated {eta:.0} s remaining"));
+                    ui.add(egui::ProgressBar::new(run.page as f32 / target as f32).text(format!("Page {} of {}  |  {} rows saved", run.page, run.total, int(run.rows))));
                 } else {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -181,7 +244,7 @@ impl App {
                     egui::Frame::new().fill(egui::Color32::from_rgb(253, 246, 233)).corner_radius(6).inner_margin(10).show(ui, |ui| {
                         ui.label(RichText::new(msg).color(WARN));
                         ui.horizontal(|ui| {
-                            if ui.button("Continue").clicked() {
+                            if !msg.contains("CAPTCHA") && ui.button("Continue").clicked() {
                                 cont = true;
                             }
                             if ui.button("Stop and keep what was collected").clicked() {

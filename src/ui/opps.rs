@@ -7,6 +7,8 @@ use eframe::egui::{self, RichText};
 
 #[derive(Default)]
 pub struct OppsState {
+    pub chosen: std::collections::BTreeSet<i64>,
+    pub markets: Vec<(String,usize,f64)>,
     pub list: Option<(Vec<Opp>, PricePanel)>,
     pub job: Option<Job<(Vec<Opp>, PricePanel)>>,
     pub err: Option<String>,
@@ -24,6 +26,7 @@ impl App {
             self.opps.dirty = false;
             self.opps.products = self.db.list_products().unwrap_or_default();
             let pid = self.opps.product;
+            self.opps.markets = if pid>0 {self.db.country_prices(pid).unwrap_or_default()} else {vec![]};
             self.opps.job = Some(jobs::spawn(&self.ctx, move |db| Ok((db.opportunities(200, pid)?, db.price_panel("", "", pid)?))));
         }
         heading(ui, "Opportunities");
@@ -37,6 +40,22 @@ impl App {
                 }
             });
             if self.opps.job.is_some() { ui.spinner(); }
+        });
+        if !self.opps.markets.is_empty() {
+            ui.collapsing("Median USD/kg by destination for this product",|ui|{
+                egui::ScrollArea::vertical().id_salt("markets").max_height(130.0).show(ui,|ui|{
+                    for (country,n,median) in &self.opps.markets { ui.label(format!("{country}   {} / kg   ({n} prices)",price(*median))); }
+                });
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.opps.chosen.is_empty(),egui::Button::new(format!("Add {} selected to CRM",self.opps.chosen.len()))).clicked() {
+                match self.db.add_selected(&self.opps.chosen.iter().copied().collect::<Vec<_>>()) {
+                    Ok(()) => { self.opps.chosen.clear(); self.crm.dirty=true; self.toast("Selected buyers added"); },
+                    Err(e) => self.opps.err=Some(e.to_string())
+                }
+            }
+            if ui.button("Clear selection").clicked() { self.opps.chosen.clear(); }
         });
         if let Some(e) = &self.opps.err { ui.colored_label(WARN, e); }
         let mut open = None;
@@ -62,6 +81,10 @@ impl App {
                 for o in list {
                     card(ui, "", |ui| {
                         ui.horizontal(|ui| {
+                            let mut chosen=self.opps.chosen.contains(&o.id);
+                            if ui.checkbox(&mut chosen,"").changed() {
+                                if chosen { self.opps.chosen.insert(o.id); } else { self.opps.chosen.remove(&o.id); }
+                            }
                             ui.label(RichText::new(format!("{}", o.score)).size(22.0).color(ACCENT));
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {

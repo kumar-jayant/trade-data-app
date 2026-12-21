@@ -55,6 +55,11 @@ impl App {
                     let words = self.settings.exclude_words.clone();
                     let s = self.settings.clone();
                     self.tools.job = Some(jobs::spawn(&self.ctx, move |db| {
+                        for action in ["units","price_kg","incoterm"] {
+                            let plan=db.plan_action(action)?;
+                            if !plan.is_empty() { db.apply_action(action,&plan)?; }
+                        }
+                        db.assign_products()?;
                         let merged = db.auto_merge_exact()?;
                         let dups = db.mark_duplicates()?;
                         let excl = db.apply_exclusions(&words)?;
@@ -79,6 +84,15 @@ impl App {
             }
         });
         ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let ready = self.tools.job.is_none() && self.tools.plan_job.is_none();
+            if ui.add_enabled(ready,egui::Button::new("Check direction and duplicates")).clicked() {
+                self.tools.job=Some(jobs::spawn(&self.ctx,|db|db.audit()));
+            }
+            if ui.add_enabled(ready,egui::Button::new("Preview hiding exact repeats")).clicked() {
+                self.tools.plan_job=Some(jobs::spawn(&self.ctx,|db|Ok(("Hide exact repeats".into(),db.review_repeats()?))));
+            }
+        });
         self.tidy_toolbar(ui);
         ui.add_space(10.0);
         self.product_groups(ui);

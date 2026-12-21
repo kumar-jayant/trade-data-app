@@ -12,6 +12,13 @@
     var st = getComputedStyle(e);
     if (r.width > 50 && r.height > 50 && st.display !== 'none' && st.visibility !== 'hidden') { cap = true; }
   });
+  function visible(e) {
+    return e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  }
+  var empty = v && v.querySelector('.layui-none, .layui-table-none, [data-empty="true"]');
+  var loading = document.querySelector('.layui-layer-loading, [aria-busy="true"], .layui-table-loading');
+  var noResults = !trs.length && visible(empty) && !visible(loading) &&
+    /^(no (matching )?(data|records|results)( (available|found|to display))?|nothing found|暂无数据|无数据)[.!。 ]*$/i.test(empty.textContent.trim());
   var fp = '';
   if (trs.length) {
     fp = trs.length + '|' + (trs[0].textContent || '').replace(/\s+/g, ' ').slice(0, 160) + '|' +
@@ -20,6 +27,6 @@
   return JSON.stringify({
     login: (window.appUser ? !!window.appUser.isLogin : null),
     rows: trs.length, total: isNaN(total) ? 1 : total, page: isNaN(page) ? 1 : page,
-    captcha: cap, fp: fp, url: location.href
+    empty: !!noResults, busy: !!visible(loading), captcha: cap, fp: fp, url: location.href
   });
 })()
