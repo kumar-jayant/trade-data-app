@@ -10,6 +10,11 @@ use egui_phosphor::regular as ic;
 
 #[derive(Default)]
 pub struct CrmState {
+    pub stage: String,
+    pub date: String,
+    pub note: String,
+    pub quote: String,
+    pub signals: String,
     pub data: Option<CrmData>,
     pub job: Option<Job<CrmData>>,
     pub act: Option<Job<()>>,
@@ -32,16 +37,23 @@ pub struct GSession {
     pub finished: bool,
 }
 
-pub enum Act { AddPerson(i64, crate::db::Person), DelPerson(i64), Email(i64), Add(i64), Status(i64, String), Quick(i64, &'static str, i64), Done(i64) }
+pub enum Act { Schedule(i64,String,String), Quote(i64,String), AddPerson(i64, crate::db::Person), DelPerson(i64), Email(i64), Add(i64), Status(i64, String), Quick(i64, &'static str, i64), Done(i64) }
 
 impl App {
     pub fn crm_do(&mut self, a: Act) {
         self.crm.act = Some(jobs::spawn(&self.ctx, move |db| {
             match a {
+                Act::Schedule(id,due,note) => db.schedule(id,&due,&note)?,
+                Act::Quote(id,text) => db.log_activity(id,"Quotation",&text)?,
                 Act::Add(id) => db.add_to_crm(id)?,
                 Act::Status(id, s) => db.set_status(id, &s)?,
                 Act::Quick(id, k, d) => db.quick_action(id, k, d)?,
                 Act::Done(t) => db.finish_task(t)?,
+                Act::AddPerson(c,p) if p.id>0 => {
+                    let changed=db.conn.execute("UPDATE people SET name=?1, role=?2, email=?3, phone=?4 WHERE id=?5 AND company_id=?6",rusqlite::params![p.name,p.role,p.email,p.phone,p.id,c])?;
+                    if changed==0 { anyhow::bail!("Contact changed. Reload the lead."); }
+                    db.log_activity(c,"Contact updated",&p.name)?;
+                }
                 Act::AddPerson(c, p) => db.add_person(c, &p)?,
                 Act::DelPerson(i) => db.delete_person(i)?,
                 Act::Email(c) => db.quick_action(c, "Email opened in mail app", 3)?,
@@ -58,6 +70,7 @@ impl App {
             self.crm.loaded = true;
             self.crm.dirty = false;
             let sel = self.crm.sel;
+            self.crm.signals = sel.and_then(|id|self.db.signals(id).ok()).unwrap_or_default();
             self.crm.job = Some(jobs::spawn(&self.ctx, move |db| db.crm_data(sel)));
         }
         let mut finished_sent: Option<i64> = None;
@@ -105,6 +118,19 @@ impl App {
         let mut open = None;
         let mut select = None;
         if let Some(d) = &self.crm.data {
+            ui.horizontal_wrapped(|ui|{
+                ui.selectable_value(&mut self.crm.stage,String::new(),format!("All ({})",d.leads.len()));
+                for status in STATUSES {
+                    let count=d.leads.iter().filter(|l| l.status==*status).count();
+                    if count>0 { ui.selectable_value(&mut self.crm.stage,status.to_string(),format!("{status} ({count})")); }
+                }
+            });
+            ui.collapsing("Follow-up calendar",|ui|{
+                let mut due:Vec<_>=d.leads.iter().filter(|l|!l.next_due.is_empty()).collect();
+                due.sort_by_key(|l|&l.next_due);
+                for l in due { if ui.link(format!("{}   {}",l.next_due,l.name)).clicked() { select=Some(l.id); } }
+            });
+            egui::ScrollArea::vertical().max_height(124.0).id_salt("due_today").show(ui,|ui|{
             card(ui, "Today", |ui| {
                 if d.today.is_empty() && d.not_contacted.is_empty() { muted(ui, "Nothing due. Add buyers from Opportunities."); }
                 for t in &d.today {
@@ -123,9 +149,11 @@ impl App {
                     });
                 }
             });
+            });
             ui.add_space(8.0);
             egui::ScrollArea::vertical().id_salt("crm_scroll").show(ui, |ui| {
                 for l in &d.leads {
+                    if !self.crm.stage.is_empty() && l.status!=self.crm.stage { continue; }
                     let is_sel = self.crm.sel == Some(l.id);
                     card(ui, "", |ui| {
                         ui.horizontal(|ui| {
@@ -146,11 +174,30 @@ impl App {
                                 }
                                 if ui.button("Open profile").clicked() { open = Some(l.id); }
                             });
+                            ui.label(&self.crm.signals);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.crm.date).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                                ui.add(egui::TextEdit::singleline(&mut self.crm.note).hint_text("Follow-up note"));
+                                if ui.button("Schedule").clicked() { acts.push(Act::Schedule(l.id,self.crm.date.clone(),self.crm.note.clone())); }
+                            });
+                            ui.horizontal_wrapped(|ui|{
+                                ui.add(egui::TextEdit::singleline(&mut self.crm.quote).hint_text("Quote reference, currency, price, terms and expiry").desired_width(380.0));
+                                if ui.add_enabled(!self.crm.quote.trim().is_empty(),egui::Button::new("Record quote")).clicked() {
+                                    acts.push(Act::Quote(l.id,std::mem::take(&mut self.crm.quote)));
+                                }
+                            });
                             accordion(ui, "People and email", true, |ui| {
                                 for p in &d.people {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&p.name).strong());
                                         ui.label(RichText::new(format!("{}  {}  {}", p.role, p.email, p.phone)).color(MUTED).size(13.0));
+                                        let phone:String=p.phone.chars().filter(char::is_ascii_digit).collect();
+                                        if !phone.is_empty() {
+                                            ui.hyperlink_to("Call", format!("tel:+{phone}"));
+                                            ui.hyperlink_to("WhatsApp", format!("https://wa.me/{phone}"));
+                                        }
+                                        if !p.email.is_empty() { ui.hyperlink_to("Email",format!("mailto:{}",crate::db::pct_encode(&p.email))); }
+                                        if ui.button("Edit").clicked() { self.crm.np=p.clone(); }
                                         if icon_button(ui, ic::TRASH, "Delete contact", "Removes this person from the company.", true).clicked() { acts.push(Act::DelPerson(p.id)); }
                                     });
                                 }
@@ -159,7 +206,7 @@ impl App {
                                     ui.add(egui::TextEdit::singleline(&mut self.crm.np.role).hint_text("Role").desired_width(100.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.crm.np.email).hint_text("Email").desired_width(170.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.crm.np.phone).hint_text("Phone").desired_width(110.0));
-                                    if icon_button(ui, ic::USER_PLUS, "Add contact person", "Saves this person under the company.", !self.crm.np.name.trim().is_empty()).clicked() {
+                                    if icon_button(ui, ic::USER_PLUS, if self.crm.np.id>0 {"Save contact"} else {"Add contact person"}, "Saves this person under the company.", !self.crm.np.name.trim().is_empty()).clicked() {
                                         acts.push(Act::AddPerson(l.id, std::mem::take(&mut self.crm.np)));
                                     }
                                 });
@@ -220,7 +267,11 @@ impl App {
             crate::gmail::start(to, su, bo, self.settings.clone(), etx, crx, std::sync::Arc::new(move || rc.request_repaint()));
             self.crm.gmail = Some(GSession { rx: erx, tx: ctx_tx, company, name, status: "Opening Gmail...".into(), preview: None, finished: false });
         }
-        if let Some(id) = select { self.crm.sel = Some(id); self.crm.dirty = true; }
+        if let Some(id) = select {
+            self.crm.np=Default::default();
+            self.crm.quote.clear(); self.crm.note.clear(); self.crm.date.clear(); self.crm.stage.clear();
+            self.crm.data=None;
+            self.crm.sel = Some(id); self.crm.dirty = true; }
         if let Some(id) = open { self.open_company(id); }
         for a in acts { self.crm_do(a); break; }
     }

@@ -7,3 +7,4 @@ pub mod report;
 pub mod scraper;
 pub mod settings;
 pub mod ui;
+mod insights;

@@ -67,6 +67,7 @@ impl App {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
         let db = Db::open(&db_path()).expect("could not open the database");
+        let _ = db.conn.execute("UPDATE searches SET status='interrupted' WHERE status='running'", []);
         let settings = Settings::load();
         // developer shortcut for screenshots / tests: TDA_PAGE=offline|companies|merges|product|country|compare|collect|settings
         let page = match std::env::var("TDA_PAGE").unwrap_or_default().as_str() {

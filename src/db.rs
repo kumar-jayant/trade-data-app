@@ -443,7 +443,14 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
-        Self::backup_before_v3(path);
+        if path.exists() && path.metadata()?.len()>0 {
+            let pre = Connection::open(path)?;
+            let upgraded: bool = pre.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='companion')",[], |r|r.get(0))?;
+            if !upgraded {
+                let b=path.with_file_name(format!("backup_pre_v4_{}.sqlite",chrono::Local::now().format("%Y%m%d_%H%M%S_%f")));
+                pre.execute("VACUUM INTO ?1",[b.to_string_lossy().as_ref()])?;
+            }
+        }
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; \
@@ -451,6 +458,7 @@ impl Db {
         )?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn);
+        conn.execute_batch(include_str!("v4.sql"))?;
         Ok(Db { conn })
     }
 
@@ -486,14 +494,13 @@ impl Db {
             let _ = conn.execute(sql, []);
         }
         let _ = conn.execute_batch(V3_TABLES);
-        // a run that never finished (app closed) must not stay "running" forever
-        let _ = conn.execute("UPDATE searches SET status='interrupted' WHERE status='running'", []);
     }
 
     pub fn open_memory() -> Result<Db> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn);
+        conn.execute_batch(include_str!("v4.sql"))?;
         Ok(Db { conn })
     }
 
@@ -592,6 +599,8 @@ impl Db {
         settings: &Settings,
     ) -> Result<usize> {
         let kw = KeywordMatcher::new(&settings.keywords);
+        let products = self.list_products()?.into_iter().map(|p| (p.id,split_list(&p.hs_prefixes),split_list(&p.include_words),split_list(&p.exclude_words))).collect::<Vec<_>>();
+        let unit_index = headers.iter().position(|h| h=="Weight Unit");
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "DELETE FROM records WHERE search_id=?1 AND page_no=?2",
@@ -604,11 +613,21 @@ impl Db {
                 "INSERT INTO records(search_id, page_no, trade_date, trade_type, hs_code, exporter, importer, detail, \
                  qty, gross_weight, net_weight, amount, unit_price, price_kg, exporter_country, importer_country, \
                  local_port, foreign_port, transaction_mode, db_name, rep_mask, completeness, auto_sample, is_sample, \
-                 sample_reason, exporter_co, importer_co, raw_json, is_small) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?23,?24,?25,?26,?27,?28)",
+                 sample_reason, exporter_co, importer_co, raw_json, is_small, kg, pkg, product_id, incoterm, hidden) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
             )?;
             for cells in rows {
                 let p = cleaning::parse_row(headers, cells, trade_type, settings, &kw);
+                let unit = unit_index.and_then(|i|cells.get(i)).map(String::as_str).unwrap_or("");
+                let kg = ((if p.net_weight>0.0 {p.net_weight} else {p.gross_weight})*weight_factor(unit)*1000.0).round()/1000.0;
+                let pkg = if kg>0.0 && p.amount>0.0 {(p.amount/kg*10000.0).round()/10000.0} else {0.0};
+                let text = p.detail.to_uppercase();
+                let product = products.iter().find(|(_,hs,inc,exc)|
+                    !(hs.is_empty() && inc.is_empty()) &&
+                    (hs.is_empty() || hs.iter().any(|x|p.hs_code.starts_with(x))) &&
+                    (inc.is_empty() || inc.iter().any(|x|text.contains(x))) &&
+                    !exc.iter().any(|x|text.contains(x))).map(|p|p.0).unwrap_or(0);
+                let exclude = settings.exclude_words.iter().any(|w| !w.trim().is_empty() && text.contains(&w.trim().to_uppercase()));
                 let exco = self.company_for(&p.exporter, &mut cache)?;
                 let imco = self.company_for(&p.importer, &mut cache)?;
                 st.execute(params![
@@ -639,11 +658,12 @@ impl Db {
                     exco,
                     imco,
                     p.raw_json,
-                    p.small as i64,
+                    p.small as i64, kg, pkg, product, incoterm_code(&p.transaction_mode), exclude as i64,
                 ])?;
                 n += 1;
             }
         }
+        tx.execute("UPDATE searches SET pages_done=?2,rows=(SELECT count(*) FROM records WHERE search_id=?1) WHERE id=?1",params![search_id,page_no])?;
         tx.commit()?;
         Ok(n)
     }
@@ -799,6 +819,9 @@ impl Db {
             return Err(anyhow!("cannot merge a company into itself"));
         }
         let tx = self.conn.unchecked_transaction()?;
+        if tx.query_row("SELECT lead_status<>'' FROM companies WHERE id=?1",[from],|r|r.get::<_,bool>(0))? {
+            return Err(anyhow!("Keep the CRM lead as the surviving company. Resolve two active leads before merging."));
+        }
         let aliases: Vec<String> = {
             let mut st = tx.prepare("SELECT alias FROM aliases WHERE company_id=?1")?;
             let v = st
@@ -911,7 +934,12 @@ impl Db {
                 } else if a.2.len() >= 6 && b.2.len() >= 6 && strsim::jaro_winkler(&a.2, &b.2) >= 0.96 {
                     Some(format!("very similar spelling ({:.0}%)", strsim::jaro_winkler(&a.2, &b.2) * 100.0))
                 } else {
-                    None
+                    let normalize = |s:&str| {
+                        let mut words = s.split_whitespace().collect::<Vec<_>>();
+                        words.sort_unstable();
+                        words.join(" ")
+                    };
+                    if a.2.len() >= 8 && normalize(&a.2)==normalize(&b.2) { Some("same words in a different order".into()) } else { None }
                 };
                 if let Some(reason) = reason {
                     out.push(Suggestion { a: a.0, a_name: a.1.clone(), b: b.0, b_name: b.1.clone(), reason });
@@ -1208,7 +1236,7 @@ impl Db {
 
     /// Merges companies whose names are identical after ignoring case, spacing and punctuation.
     pub fn auto_merge_exact(&self) -> Result<usize> {
-        let mut st = self.conn.prepare("SELECT id, name FROM companies WHERE merged_into IS NULL ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT id, name FROM companies WHERE merged_into IS NULL AND coalesce(lead_status,\'\')=\'\' ORDER BY id")?;
         let all: Vec<(i64, String)> =
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
@@ -1619,7 +1647,7 @@ impl Db {
     pub fn apply_action(&self, action: &str, changes: &[Change]) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
         for (id, col, _, new) in changes {
-            if !["kg", "pkg", "incoterm", "price_flag"].contains(&col.as_str()) { continue; }
+            if !["kg", "pkg", "incoterm", "price_flag", "hidden"].contains(&col.as_str()) { continue; }
             tx.execute(&format!("UPDATE records SET {col}=?1 WHERE id=?2"), params![new, id])?;
         }
         crate::logging::info(&format!("action '{action}' applied to {} rows", changes.len()));
@@ -1638,7 +1666,7 @@ impl Db {
         let changes: Vec<Change> = serde_json::from_str(&json).unwrap_or_default();
         let tx = self.conn.unchecked_transaction()?;
         for (id, col, old, _) in &changes {
-            if !["kg", "pkg", "incoterm", "price_flag"].contains(&col.as_str()) { continue; }
+            if !["kg", "pkg", "incoterm", "price_flag", "hidden"].contains(&col.as_str()) { continue; }
             tx.execute(&format!("UPDATE records SET {col}=?1 WHERE id=?2"), params![old, id])?;
         }
         tx.execute("DELETE FROM action_log WHERE id=?1", [lid])?;
@@ -1732,6 +1760,7 @@ impl Db {
             let so = if sup >= 3 { 1.0 } else if sup == 2 { 0.7 } else { 0.3 };
             let score = (30.0 + 25.0 * act + 20.0 * rec + 15.0 * vol + 10.0 * so).round() as i64;
             let mut why = Vec::new();
+            if days <= 30 && n==1 { why.push("newly observed buyer".into()); }
             if n >= 3 { why.push(format!("{n} repeat shipments")); } else if n == 1 { why.push("single shipment so far".to_string()); }
             if days <= 30 { why.push("shipped in the last 30 days".into()); } else if days > 180 { why.push("no shipment for 6+ months".into()); }
             if sup >= 2 { why.push(format!("buys from {sup} suppliers")); }
