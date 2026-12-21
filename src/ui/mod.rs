@@ -8,6 +8,7 @@ mod settings_view;
 mod tools;
 mod opps;
 mod crm;
+mod pair;
 mod report;
 pub mod theme;
 pub mod widgets;
@@ -33,6 +34,7 @@ pub enum Page {
     Leads,
     Opps,
     Crm,
+    Pair,
     Report,
     Settings,
 }
@@ -55,6 +57,7 @@ pub struct App {
     pub tools: tools::ToolsState,
     pub opps: opps::OppsState,
     pub crm: crm::CrmState,
+    pub pair: pair::Pair,
     pub report: report::ReportState,
     pub palette_open: bool,
     pub palette_q: String,
@@ -113,6 +116,7 @@ impl App {
             tools: Default::default(),
             opps: Default::default(),
             crm: Default::default(),
+            pair: Default::default(),
             report: Default::default(),
             palette_open: false,
             palette_q: String::new(),
@@ -172,6 +176,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
             (Page::Offline, regular::MAGNIFYING_GLASS, "Offline search"),
             (Page::Opps, regular::TARGET, "Opportunities"),
             (Page::Crm, regular::HANDSHAKE, "CRM"),
+            (Page::Pair, regular::DEVICE_MOBILE, "Companion"),
             (Page::Product, regular::PACKAGE, "Product"),
             (Page::Country, regular::GLOBE, "Country"),
         ],
@@ -260,6 +265,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_zoom_factor(self.settings.zoom.clamp(0.8, 1.8));
         self.poll_collect();
+        self.poll_pair();
         let k = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
         if ctx.input_mut(|i| i.consume_shortcut(&k)) {
             self.palette_open = !self.palette_open;
@@ -345,6 +351,7 @@ impl eframe::App for App {
                 Page::Leads => self.show_leads(ui),
                 Page::Opps => self.show_opps(ui),
                 Page::Crm => self.show_crm(ui),
+                Page::Pair => self.show_pair(ui),
                 Page::Report => self.show_report(ui),
                 Page::Settings => self.show_settings(ui),
             });

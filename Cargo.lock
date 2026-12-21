@@ -4303,6 +4303,7 @@ dependencies = [
  "futures",
  "rand 0.8.8",
  "regex",
+ "reqwest",
  "rfd",
  "rusqlite",
  "rust_xlsxwriter",

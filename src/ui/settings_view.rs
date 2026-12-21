@@ -126,6 +126,7 @@ impl App {
                 }
             }
         }
+        if restore && (self.pair.enabled() || self.collect.running()) { self.toast("Disconnect sync and stop collection before restore."); return; }
         if restore {
             if let Some(path) = rfd::FileDialog::new().add_filter("SQLite", &["sqlite", "db"]).pick_file() {
                 match self.restore_from(&path) {
