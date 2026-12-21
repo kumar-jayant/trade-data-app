@@ -79,7 +79,10 @@ class MainActivity:ComponentActivity() {
             if(data.has("owner")) TextButton(onClick={ account=!account;selected="" }) { Text("Account") }
         }
         if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if(message.isNotEmpty()) Text(message,color=MaterialTheme.colorScheme.error)
+        if(message.isNotEmpty()) {
+            Text(message,color=MaterialTheme.colorScheme.error,maxLines=3)
+            if(selected!="") TextButton(onClick={selected="";runJob {Store.load(ctx)}}) {Text("Reload saved version")}
+        }
         if(!data.has("owner") || account) {
             var ref by remember { mutableStateOf(data.optString("project")) }
             var api by remember { mutableStateOf(data.optString("api")) }
@@ -186,6 +189,7 @@ class MainActivity:ComponentActivity() {
             }
             Field("Buyer notes",body.optString("notes")) { v->change{it.put("notes",v)} }
             Text("People",style=MaterialTheme.typography.titleLarge)
+            Text("Enter a name and include the country code for calls.",style=MaterialTheme.typography.bodySmall)
             body.getJSONArray("people").objects().forEachIndexed { i,p ->
                 Card {
                     Column(Modifier.padding(12.dp)) {
@@ -217,7 +221,7 @@ class MainActivity:ComponentActivity() {
                 change {it.getJSONArray("tasks").put(JSONObject().put("note",note).put("due",date).put("done",false))}
                 note=""
             }){Text("Add follow-up")}
-            Button(modifier=Modifier.fillMaxWidth(),enabled=!busy,onClick={
+            Button(modifier=Modifier.fillMaxWidth(),enabled=!busy && body.getJSONArray("people").objects().all { it.optString("name").isNotBlank() },onClick={
                 val updated=body.copyJson()
                 updated.getJSONArray("activities").put(JSONObject().put("kind","Android edit").put("text",updated.getString("status"))
                     .put("at",LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))))

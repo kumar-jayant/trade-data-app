@@ -125,6 +125,11 @@ pub fn start(
         };
         let mut search_id = resume.map(|r| r.0).unwrap_or(0);
         let result = rt.block_on(run(&ctx, &params, resume, &settings, &mut search_id));
+        if result.is_err() && search_id > 0 {
+            if let Ok(c)=rusqlite::Connection::open(db_path()) {
+                let _=c.execute("UPDATE searches SET status='interrupted' WHERE id=?1 AND status='running'",[search_id]);
+            }
+        }
         match result {
             Ok(msg) => ctx.send(Event::Finished { search_id, ok: true, msg }),
             Err(e) => ctx.send(Event::Finished { search_id, ok: false, msg: format!("{e:#}") }),
@@ -230,8 +235,19 @@ async fn collect(
     let search_url = settings.base_url.clone();
 
     // 1. open the site and make sure the user is logged in
-    page.goto(search_url.as_str()).await?;
+    for attempt in 1..=3 {
+        if ctx.stop_requested() {return Err(anyhow!("stopped"));}
+        match page.goto(search_url.as_str()).await {
+            Ok(_) => break,
+            Err(e) if attempt==3 => return Err(anyhow!("Website unavailable after 3 attempts: {e}")),
+            Err(_) => {
+                ctx.log("Connection failed. Retrying the search page.");
+                tokio::time::sleep(Duration::from_secs(2*attempt)).await;
+            }
+        }
+    }
     loop {
+        if ctx.stop_requested() {return Err(anyhow!("stopped"));}
         let mut st = None;
         for _ in 0..30 {
             st = state(&page).await;
@@ -343,12 +359,25 @@ fn validate(p: &SearchParams) -> Result<()> {
 // A visible challenge requires a human. Observe only its disappearance.
 async fn wait_human(ctx: &Ctx, page: &Page) -> Result<()> {
     ctx.send(Event::NeedUser("Solve the CAPTCHA in Chromium. Collection resumes automatically.".into()));
+    let mut missing=0;
     loop {
         if ctx.stop_requested() { return Err(anyhow!("stopped")); }
         tokio::time::sleep(Duration::from_millis(650)).await;
-        if state(page).await.is_some_and(|s| !s.captcha && s.login == Some(true)) {
-            ctx.log("Verification complete. Checking saved position.");
-            return Ok(());
+        match state(page).await {
+            Some(s) if s.captcha => missing=0,
+            Some(s) if s.login==Some(true) => {
+                ctx.log("Verification complete. Checking saved position.");
+                return Ok(());
+            }
+            _ => {
+                missing+=1;
+                if missing>=20 {
+                    if !ctx.ask("Connection or login lost. Restore the session and press Continue.").await {
+                        return Err(anyhow!("stopped"));
+                    }
+                    missing=0;
+                }
+            }
         }
     }
 }
@@ -356,6 +385,7 @@ async fn wait_human(ctx: &Ctx, page: &Page) -> Result<()> {
 async fn wait_for_table(ctx: &Ctx, page: &Page) -> Result<PageState> {
     let mut empty_ticks = 0;
     let mut verified = false;
+    let mut retry_available = true;
     loop {
         for tick in 0..60 {
             if ctx.stop_requested() { return Err(anyhow!("stopped")); }
@@ -370,6 +400,11 @@ async fn wait_for_table(ctx: &Ctx, page: &Page) -> Result<PageState> {
                 if !s.busy && s.rows > 0 && s.page == 1 { return Ok(s); }
                 empty_ticks = if s.empty { empty_ticks+1 } else { 0 };
                 if empty_ticks >= 2 { return Ok(s); }
+                if tick==30 && retry_available && !s.busy && !s.empty {
+                    ctx.log("No response yet. Retrying once.");
+                    retry_available=false;
+                    verified=true;
+                }
                 if verified && !s.busy && tick > 1 {
                     page.evaluate("document.querySelector('button.search-btn')?.click()").await?;
                     verified = false;

@@ -72,3 +72,43 @@ fn median_forecast_needs_history() {
     assert!(next_date(&dates[..2]).is_none());
     assert_eq!(next_date(&dates).unwrap().to_string(),"2026-01-31");
 }
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    #[test]
+    fn repeat_preview_and_undo_keep_raw_records() {
+        let db=Db::open_memory().unwrap();
+        db.conn.execute_batch(r#"INSERT INTO records(trade_type,raw_json) VALUES
+            ('Export','{"Import & Export":"Import"}'),
+            ('Export','{"Import & Export":"Import"}')"#).unwrap();
+        assert!(db.audit().unwrap().starts_with("1 repeated source rows. 2 Import/Export differences."));
+        let plan=db.review_repeats().unwrap();
+        assert_eq!(plan.len(),1);
+        db.apply_action("repeat",&plan).unwrap();
+        assert!(db.review_repeats().unwrap().is_empty());
+        db.undo_last_action().unwrap();
+        assert_eq!(db.review_repeats().unwrap().len(),1);
+    }
+    #[test]
+    fn migrate_and_back_up_once_per_day() {
+        let root=std::env::temp_dir().join(format!("trade-migrate-{}",rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file=root.join("test.sqlite");
+        {
+            let db=Db::open(&file).unwrap();
+            db.conn.execute_batch("DROP TABLE companion; INSERT INTO companies(name,norm) VALUES('Demo','demo');").unwrap();
+        }
+        {
+            let db=Db::open(&file).unwrap();
+            db.daily_backup(&root).unwrap();
+            db.daily_backup(&root).unwrap();
+            let daily=root.join("daily-backups");
+            assert_eq!(daily.read_dir().unwrap().count(),1);
+            let copy=Db::open(&daily.read_dir().unwrap().next().unwrap().unwrap().path()).unwrap();
+            assert_eq!(copy.count_companies().unwrap(),1);
+            assert!(root.read_dir().unwrap().any(|p|p.unwrap().file_name().to_string_lossy().starts_with("backup_pre_v4")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

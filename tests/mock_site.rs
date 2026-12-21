@@ -42,7 +42,7 @@ function render(){
 document.getElementById('go').onclick=function(){setTimeout(render,500);};
 </script></body></html>"#;
 
-fn serve() -> String {
+fn serve(body: String) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", l.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -50,7 +50,7 @@ fn serve() -> String {
             if let Ok(mut s) = s {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf);
-                let body = PAGE.as_bytes();
+                let body = body.as_bytes();
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = s.write_all(body);
             }
@@ -102,7 +102,7 @@ fn collects_all_pages_and_resumes() {
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("TDA_DATA_DIR", &dir);
     std::env::set_var("TDA_NO_SANDBOX", "1");
-    let url = serve();
+    let url = serve(PAGE.to_owned());
 
     let (ok, msg, logs) = run(None, &url, &chromium);
     assert!(ok, "{msg} {logs:?}");
@@ -128,5 +128,11 @@ fn collects_all_pages_and_resumes() {
     let (ok, msg, _) = run(Some((s.id, 2)), &url, &chromium);
     assert!(ok, "{msg}");
     assert_eq!(db.count_records(&all).unwrap(), 15);
+    let empty=serve(PAGE.replace("setTimeout(render,500);",
+        r#"document.getElementById('out').innerHTML='<div class="layui-table-view" lay-id="transactionDataTable"><div class="layui-none">No data</div></div>';"#));
+    let (ok,msg,logs)=run(None,&empty,&chromium);
+    assert!(ok && msg.contains("No matching"),"{msg} {logs:?}");
+    assert_eq!(db.list_searches().unwrap()[0].rows,0);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

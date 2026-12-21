@@ -37,7 +37,7 @@ impl App {
                         }
                         Err(e) => {
                             p.message=format!("Sync paused. {e}");
-                            if e.to_string().contains("40") || e.to_string().contains("different account") {
+                            if e.downcast_ref::<reqwest::Error>().and_then(|x|x.status()).is_some_and(|s|s.is_client_error()) || e.to_string().contains("different account") {
                                 p.active=false;
                                 p.session=Session::default();
                                 p.consent=false;

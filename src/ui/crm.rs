@@ -267,7 +267,7 @@ impl App {
             crate::gmail::start(to, su, bo, self.settings.clone(), etx, crx, std::sync::Arc::new(move || rc.request_repaint()));
             self.crm.gmail = Some(GSession { rx: erx, tx: ctx_tx, company, name, status: "Opening Gmail...".into(), preview: None, finished: false });
         }
-        if let Some(id) = select {
+        if let Some(id) = select.filter(|_| self.crm.job.is_none()) {
             self.crm.np=Default::default();
             self.crm.quote.clear(); self.crm.note.clear(); self.crm.date.clear(); self.crm.stage.clear();
             self.crm.data=None;

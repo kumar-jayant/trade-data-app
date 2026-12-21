@@ -1348,6 +1348,26 @@ impl Db {
     // ---------------------------------------------------------- backup
 
     /// Writes a consistent copy of the whole database to `path`.
+    /// Keep the last seven daily snapshots. Never rotate manual or pre-upgrade copies.
+    pub fn daily_backup(&self, folder:&Path) -> Result<()> {
+        if self.count("SELECT EXISTS(SELECT 1 FROM records UNION ALL SELECT 1 FROM companies)") == 0 {return Ok(());}
+        let folder=folder.join("daily-backups");
+        std::fs::create_dir_all(&folder)?;
+        let file=folder.join(format!("daily-{}.sqlite",chrono::Local::now().format("%Y-%m-%d")));
+        if file.exists() {return Ok(());}
+        let temp=folder.join(format!("daily-{}.partial",std::process::id()));
+        self.backup_to(&temp)?;
+        std::fs::rename(temp,file)?;
+        let mut own=std::fs::read_dir(&folder)?.flatten().map(|e|e.path()).filter(|path|{
+            let name=path.file_name().and_then(|s|s.to_str()).unwrap_or("");
+            name.strip_prefix("daily-").and_then(|s|s.strip_suffix(".sqlite"))
+                .is_some_and(|date|chrono::NaiveDate::parse_from_str(date,"%Y-%m-%d").is_ok())
+        }).collect::<Vec<_>>();
+        own.sort();
+        for old in own.into_iter().rev().skip(7) {std::fs::remove_file(old)?;}
+        Ok(())
+    }
+
     pub fn backup_to(&self, path: &Path) -> Result<()> {
         if path.exists() {
             std::fs::remove_file(path)?;
@@ -2034,6 +2054,8 @@ impl Db {
                 "import": self.count("SELECT COUNT(*) FROM records WHERE trade_type='Import'"),
                 "export": self.count("SELECT COUNT(*) FROM records WHERE trade_type='Export'"),
                 "hidden_irrelevant": self.count("SELECT COUNT(*) FROM records WHERE hidden=1"),
+                "repeated_source_rows": self.count("SELECT COUNT(*) FROM repeated_rows"),
+                "direction_differences": self.count("SELECT COUNT(*) FROM direction_review"),
                 "hidden_duplicate": self.count("SELECT COUNT(*) FROM records WHERE hidden=2"),
                 "samples": self.count("SELECT COUNT(*) FROM records WHERE is_sample=1"),
                 "small_shipments": self.count("SELECT COUNT(*) FROM records WHERE is_small=1"),

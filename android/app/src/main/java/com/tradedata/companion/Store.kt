@@ -127,12 +127,7 @@ object Store {
         var offset=0
         while (true) {
             val batch=JSONArray(request(d,"rest/v1/trade_leads?select=key,rev,body&order=key.asc&limit=200&offset="+offset))
-            for (remote in batch.objects()) {
-                val id=remote.getString("key")
-                val local=rows.optJSONObject(id)
-                if(local==null || !local.optBoolean("dirty")) rows.put(id,remote)
-                else if(local.getLong("rev")!=remote.getLong("rev")) local.put("conflict",remote)
-            }
+            for (remote in batch.objects()) mergeRemote(rows,remote)
             offset+=batch.length()
             if(batch.length()<200) break
         }
@@ -158,4 +153,11 @@ fun dueToday(data:JSONObject):Int {
     return data.leads().records().sumOf { row ->
         row.body().getJSONArray("tasks").objects().count { !it.getBoolean("done") && it.getString("due")<=date }
     }
+}
+
+fun mergeRemote(rows:JSONObject,remote:JSONObject) {
+    val id=remote.getString("key")
+    val local=rows.optJSONObject(id)
+    if(local==null || !local.optBoolean("dirty")) rows.put(id,remote)
+    else if(local.getLong("rev")!=remote.getLong("rev")) local.put("conflict",remote)
 }
