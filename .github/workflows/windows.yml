@@ -21,3 +21,9 @@ jobs:
         with:
           name: trade-data-windows
           path: target/release/trade_data_app.exe
+      - name: Exercise collection in Chrome against the local mock
+        timeout-minutes: 6
+        run: |
+          $env:TDA_CHROMIUM = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          if (!(Test-Path $env:TDA_CHROMIUM)) { throw "Chrome is missing" }
+          cargo test --test mock_site -- --nocapture

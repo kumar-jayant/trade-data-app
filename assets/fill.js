@@ -1,4 +1,4 @@
-function (P) {
+async function (P) {
   // Fills the website's QUICK search form and presses Search.
   // P = { trade_type, product, hs_code, importer, exporter, importer_country, exporter_country, date_from, date_to }
   // If the website changes its form, edit this file: a copy named fill.js in the app's data
@@ -8,7 +8,15 @@ function (P) {
   try {
     var tab = document.querySelector('li.searchForm[data-source-value="' + P.trade_type + '"] a');
     if (tab) { if (!tab.classList.contains('active')) { tab.click(); } L('tab: ' + P.trade_type); }
-    else { L('WARN: Import/Export tab not found'); }
+    else { throw new Error('Import/Export tab not found'); }
+    function selected() {
+      var active = document.querySelector('li.searchForm a.active, li.searchForm.active a');
+      return active && active.closest('li').getAttribute('data-source-value') === P.trade_type;
+    }
+    for (var delay = 0; delay < 20 && !selected(); delay++) {
+      await new Promise(function (resolve) { setTimeout(resolve, 100); });
+    }
+    if (!selected()) { throw new Error('Cannot verify the ' + P.trade_type + ' tab'); }
 
     var mode = document.getElementById('search_mode');
     if (mode && mode.value !== 'quick') {
@@ -98,7 +106,9 @@ function (P) {
 
     var btn = document.querySelector('#form_search button.search-btn') || document.querySelector('button.search-btn');
     if (!btn) { L('ERROR: search button not found'); return JSON.stringify({ ok: false, log: log }); }
-    setTimeout(function () { btn.click(); }, 300);
+    await new Promise(function (resolve) { setTimeout(resolve, 300); });
+    if (!selected()) { throw new Error('Search tab changed'); }
+    btn.click();
     L('search submitted');
     return JSON.stringify({ ok: true, log: log });
   } catch (e) {

@@ -26,7 +26,7 @@ fn is_contact_key(k: &str) -> bool {
 fn redacted_copy(db: &Db, to: &Path) -> Result<()> {
     db.backup_to(to)?;
     let c = rusqlite::Connection::open(to)?;
-    c.execute_batch("DELETE FROM contacts; DELETE FROM people; DELETE FROM email_templates; UPDATE companies SET notes='';")?;
+    c.execute_batch("DELETE FROM companion; DELETE FROM pairing; DELETE FROM td_local; DELETE FROM tasks; DELETE FROM activities; DELETE FROM contacts; DELETE FROM people; DELETE FROM email_templates; UPDATE companies SET notes='';")?;
     let rows: Vec<(i64, String)> = {
         let mut st = c.prepare("SELECT id, raw_json FROM records")?;
         let v = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;

@@ -1,4 +1,6 @@
-# Trade Data
+# Trade Data 3.1.0
+
+[Cloudflare setup, Android pairing and recovery](cloudflare/README.md)
 
 A Windows desktop app (Rust + egui) that collects import/export trade records from the
 Bloomingglobal search site, stores them in a local SQLite database, and lets you explore them offline.
