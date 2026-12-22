@@ -31,5 +31,18 @@ jobs:
           node-version: '24'
       - working-directory: cloudflare
         run: |
-          npm install --no-save --no-audit miniflare@4
+          npm install --no-save --no-audit miniflare@4 wrangler@4
+          node --check setup.mjs
+          npx wrangler deploy --help | grep -- "--secrets-file"
+          npx wrangler d1 list --help | grep -- "--json"
           node test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trade-data-cloudflare-3.1.0
+          path: |
+            cloudflare/setup.mjs
+            cloudflare/recover.mjs
+            cloudflare/schema.sql
+            cloudflare/worker.mjs
+            cloudflare/notify.mjs
+            cloudflare/README.md

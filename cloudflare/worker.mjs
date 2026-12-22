@@ -56,7 +56,7 @@ export async function route(req, env, ctx, desktop) {
     const bound=await q("SELECT source,saved_at FROM td_meta WHERE id=1").first();
     return bound.source===source?json({saved_at:bound.saved_at}):json(null,409);
   }
-  if(!m.source || req.headers.get("X-Source")!==m.source) return json(null,409);
+  if(!get && (!m.source || req.headers.get("X-Source")!==m.source)) return json(null,409);
   if(path==="/v1/status" && !get) {
     const {state}=await req.json();
     check(typeof state==="string" && state.length<=80);
@@ -79,7 +79,7 @@ export async function route(req, env, ctx, desktop) {
   if(path==="/v1/backup/part" && get) {
     check(generation===m.current_backup && positive(part));
     const row=await q("SELECT bytes FROM td_backup WHERE generation=? AND part=?",generation,part).first();
-    return row?new Response(row.bytes,{headers:{"Cache-Control":"no-store"}}):json(null,404);
+    return row?new Response(new Uint8Array(row.bytes),{headers:{"Cache-Control":"no-store"}}):json(null,404);
   }
   check(!get && generation!==m.current_backup && generation!==m.previous_backup);
   if(path==="/v1/backup/start") {

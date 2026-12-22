@@ -1,5 +1,8 @@
 import { Miniflare } from "miniflare";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 const windows="a".repeat(64),android="b".repeat(64),source="c".repeat(32);
 const mf=new Miniflare({modules:true,scriptPath:"worker.mjs",modulesRules:[{type:"ESModule",include:["**/*.mjs"]}],
@@ -41,5 +44,30 @@ try {
   await backup("finish",{rows:1,parts:1,bytes:2});
   assert.deepEqual(await backup("part"),new Uint8Array([2,9]));
   assert.equal((await db.prepare("SELECT importer FROM trade_records").first()).importer,"Buyer");
+  const tmp=mkdtempSync(join(tmpdir(),"recovery-"));
+  const file=join(tmp,"sample.sqlite"), local=new DatabaseSync(file);
+  local.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, sample BLOB); INSERT INTO records(sample) VALUES(zeroblob(550000))");
+  local.close();
+  const bytes=readFileSync(file), gen="d".repeat(32);
+  const endpoint=(path)=>"backup/"+path+"?generation="+gen;
+  await call(endpoint("start"),windows,{});
+  await call(endpoint("part")+"&part=0",windows,bytes.subarray(0,524288));
+  assert.equal((await call("backup")).current,k);
+  await call(endpoint("part")+"&part=1",windows,bytes.subarray(524288));
+  await call(endpoint("shipments"),windows,[{id:1,importer:"Buyer"}]);
+  await call(endpoint("finish"),windows,{parts:2,rows:1,bytes:bytes.length});
+  const dbid="00000000-0000-0000-0000-000000000001";
+  process.env.LOCALAPPDATA=tmp;
+  const dir=join(tmp,"TradeData-Cloudflare",dbid);
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,"worker.json"),JSON.stringify({url:"https://worker.demo.workers.dev"}));
+  writeFileSync(join(dir,"device-keys.json"),JSON.stringify({WINDOWS_KEY:windows}));
+  process.argv[2]=dbid;
+  const savedFetch=globalThis.fetch;
+  globalThis.fetch=(url,opts)=>mf.dispatchFetch(url,opts);
+  try {
+    await import("./recover.mjs");
+    assert.deepEqual(readFileSync(join(dir,"recovered-"+gen+".sqlite")),bytes);
+  } finally { globalThis.fetch=savedFetch; rmSync(tmp,{recursive:true,force:true}); }
   console.log("D1 pairing, device permissions, mobile edits, stale writes, status and backup publication passed");
 } finally { await mf.dispose(); }

@@ -1,4 +1,4 @@
-//! One Windows database paired with a private Cloudflare Worker. CRM aggregates only.
+//! One Windows database paired with a private Cloudflare Worker. CRM sync and complete SQLite snapshots.
 //! No HTTP request runs while a SQLite write transaction is open.
 use crate::db::Db;
 use anyhow::{ensure,Context,Result};
