@@ -124,7 +124,7 @@ impl Session {
         if self.last_state!=state {
             self.headers(client.post(self.url("status")))
                 .json(&json!({"state":state})).send().await?.error_for_status()?;
-            self.last_state=state;
+            self.last_state.clone_from(&state);
         }
         c.execute("INSERT OR IGNORE INTO companion(company_id) SELECT id FROM companies WHERE merged_into IS NULL AND lead_status<>''",[])?;
         let mut remote=std::collections::HashMap::new();
