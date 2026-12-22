@@ -1,4 +1,4 @@
-//! One Windows database paired with one Supabase user. CRM aggregates only.
+//! One Windows database paired with a private Cloudflare Worker. CRM aggregates only.
 //! No HTTP request runs while a SQLite write transaction is open.
 use crate::db::Db;
 use anyhow::{ensure,Context,Result};
@@ -87,56 +87,53 @@ impl Conflict {
 
 #[derive(Default)]
 pub struct Session {
-    pub project:String,pub api:String,pub email:String,pub password:String,
-    access:String,refresh:String,owner:String,expires:i64,last_state:String,
+    pub project:String, pub password:String, pub backup_now:bool, pub backup_status:String,
+    owner:String, source:String,last_state:String, last_backup_try:i64,
 }
 impl Session {
-    fn url(&self,path:&str)->String {format!("https://{}.supabase.co/{path}",self.project)}
+    fn url(&self,path:&str)->String {format!("{}/v1/{path}",self.project)}
     fn headers(&self,r:RequestBuilder)->RequestBuilder {
-        r.header("apikey",&self.api).bearer_auth(&self.access)
-    }
-    async fn auth(&mut self,client:&Client)->Result<()> {
-        ensure!(self.project.len()==20 && self.project.bytes().all(|b|b.is_ascii_lowercase() || b.is_ascii_digit()),"Invalid project reference");
-        ensure!(self.api.starts_with("sb_publishable_"),"A publishable key is required");
-        if chrono::Utc::now().timestamp()+120<self.expires {return Ok(())}
-        let (grant,body)=if self.refresh.is_empty() {
-            ("password",json!({"email":self.email,"password":self.password}))
-        } else {("refresh_token",json!({"refresh_token":self.refresh}))};
-        let path=format!("auth/v1/token?grant_type={grant}");
-        let r=client.post(self.url(&path)).header("apikey",&self.api).json(&body).send().await?.error_for_status()?;
-        self.password.clear();
-        let data:serde_json::Value=r.json().await?;
-        self.owner=data["user"]["id"].as_str().context("Missing user")?.to_owned();
-        self.access=data["access_token"].as_str().context("Missing token")?.to_owned();
-        self.refresh=data["refresh_token"].as_str().context("Missing refresh token")?.to_owned();
-        self.expires=chrono::Utc::now().timestamp()+data["expires_in"].as_i64().unwrap_or(3600);
-        Ok(())
+        r.header("X-Workspace",&self.owner).header("X-Source",&self.source).bearer_auth(&self.password)
     }
     pub async fn sync(&mut self,state:String)->Result<Vec<Conflict>> {
-        let client=Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build()?;
-        self.auth(&client).await?;
+        self.project=self.project.trim().trim_end_matches('/').to_string();
+        self.password=self.password.trim().to_string();
+        ensure!(regex::Regex::new(r"^https://[a-z0-9-]+[.][a-z0-9-]+[.]workers[.]dev$")?.is_match(&self.project),"Enter the HTTPS workers.dev URL");
+        ensure!(regex::Regex::new("^[a-f0-9]{64}$")?.is_match(&self.password),"Enter the Windows pairing key");
+        let client=Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build()?;
+        if self.owner.is_empty() {
+            let v:serde_json::Value=client.get(self.url("session")).bearer_auth(&self.password).send().await?.error_for_status()?.json().await?;
+            ensure!(v["role"]=="windows","Use the Windows pairing key");
+            self.owner=v["owner"].as_str().context("Missing workspace")?.to_owned();
+        }
         let db=Db{conn:Connection::open(crate::settings::db_path())?};
         let c=&db.conn;
         c.busy_timeout(Duration::from_secs(6))?;
         let account=format!("{}/{}",self.project,self.owner);
-        c.execute("INSERT OR IGNORE INTO pairing(singleton,owner) VALUES(1,?)",[&account])?;
-        ensure!(c.query_row("SELECT owner FROM pairing WHERE singleton=1",[],|r| r.get::<_,String>(0))?==account,
-            "Database paired to a different account. No data uploaded.");
+        let (source,existing):(String,Option<String>)=c.query_row("SELECT source,workspace FROM td_local WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(existing.as_ref().is_none_or(|x|x==&account),"Database paired to a different account. No data uploaded.");
+        self.source=source;
+        let bound:serde_json::Value=self.headers(client.post(self.url("bind"))).json(&json!({"source":self.source})).send().await?.error_for_status()?.json().await?;
+        if existing.is_none() {
+            let tx=c.unchecked_transaction()?;
+            tx.execute("UPDATE td_local SET workspace=? WHERE id=1",[&account])?;
+            // Legacy revision numbers belong to the previous service only.
+            tx.execute("UPDATE companion SET version=0,baseline='{}'",[])?;
+            tx.commit()?;
+        }
         if self.last_state!=state {
-            self.headers(client.post(self.url("rest/v1/trade_status?on_conflict=owner_id")))
-                .header("Prefer","resolution=merge-duplicates")
-                .json(&json!({"owner_id":self.owner,"state":state,"changed":chrono::Utc::now().to_rfc3339()}))
-                .send().await?.error_for_status()?;
+            self.headers(client.post(self.url("status")))
+                .json(&json!({"state":state})).send().await?.error_for_status()?;
             self.last_state=state;
         }
         c.execute("INSERT OR IGNORE INTO companion(company_id) SELECT id FROM companies WHERE merged_into IS NULL AND lead_status<>''",[])?;
         let mut remote=std::collections::HashMap::new();
         loop {
-            let path=format!("rest/v1/trade_leads?select=key,rev,body&order=key.asc&limit=200&offset={}",remote.len());
+            let path=format!("leads?offset={}",remote.len());
             let rows:Vec<Remote>=self.headers(client.get(self.url(&path))).send().await?.error_for_status()?.json().await?;
             let n=rows.len();
             for row in rows { ensure!(remote.insert(row.key.clone(),row).is_none(),"Remote list changed. Retry sync."); }
-            if n<200 {break;}
+            if n<40 {break;}
         }
         let local=c.prepare("SELECT company_id,remote_id,version,baseline FROM companion JOIN companies ON companies.id=company_id WHERE merged_into IS NULL AND lead_status<>''")?
             .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?)))?
@@ -157,12 +154,25 @@ impl Session {
                 }
             } else { ensure!(version==0,"Missing remote lead. Check account and backup."); }
             if !clean {
-                let rev:i64=self.headers(client.post(self.url("rest/v1/rpc/save_trade_lead")))
+                let rev:i64=self.headers(client.post(self.url("leads")))
                     .json(&json!({"k":k,"base":version,"payload":body})).send().await?.error_for_status()?.json().await?;
                 ensure!(rev>0,"Another device saved a change. Sync again for review.");
                 c.execute("UPDATE companion SET version=?,baseline=? WHERE company_id=? AND version=?",
                     params![rev,serde_json::to_string(&body)?,id,version])?;
             }
+        }
+        let now=chrono::Utc::now().timestamp();
+        let saved=bound["saved_at"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok());
+        let due=saved.as_ref().is_none_or(|v|now-v.timestamp()>=86400);
+        if self.backup_now || (due && now-self.last_backup_try>=1800 && !state.starts_with("Page ") && state!="Collecting") {
+            self.backup_now=false;
+            self.last_backup_try=now;
+            self.backup_status=match self.backup(&client,&db).await {
+                Ok(rows)=>format!("D1 backup complete • {rows} trade records • {}",chrono::Local::now().format("%F %R")),
+                Err(e)=>format!("Backup failed. CRM sync remains enabled. {e}"),
+            };
+        } else if self.backup_status.is_empty() {
+            self.backup_status=format!("Last D1 backup: {}",bound["saved_at"].as_str().unwrap_or("pending"));
         }
         Ok(conflicts)
     }
@@ -187,3 +197,68 @@ mod tests {
         assert_eq!(snapshot(&db.conn,1).unwrap().status,"Replied");
     }
 }
+
+impl Session {
+    async fn backup(&self,client:&Client,db:&Db)->Result<i64> {
+        use std::io::Read;
+        let generation=format!("{:032x}",rand::random::<u128>());
+        let file=crate::settings::data_dir().join(format!(".snapshot-{generation}.sqlite"));
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) { let _=std::fs::remove_file(&self.0); }
+        }
+        let _cleanup=Clean(file.clone());
+        db.backup_to(&file)?;
+        let url=|p:&str|self.url(&format!("backup/{p}?generation={generation}"));
+        let send=|p:&str|self.headers(client.post(url(p)));
+        let mut f=std::fs::File::open(&file)?;
+        let bytes=f.metadata()?.len();
+        send("start").send().await?.error_for_status()?;
+        let mut parts=0;
+        let mut buf=vec![0u8;512*1024];
+        loop {
+            let n=f.read(&mut buf)?;
+            if n==0 {break;}
+            self.headers(client.post(format!("{}&part={parts}",url("part"))))
+                .body(buf[..n].to_vec()).send().await?.error_for_status()?;
+            parts+=1;
+        }
+        // Derive the queryable trade table from exactly the same point-in-time copy.
+        let c=Connection::open_with_flags(&file,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let count:i64=c.query_row("SELECT count(*) FROM records",[],|r|r.get(0))?;
+        let mut q=c.prepare("SELECT * FROM records ORDER BY id")?;
+        let names=q.column_names().iter().map(|x|x.to_string()).collect::<Vec<_>>();
+        let mut rows=q.query([])?;
+        let mut batch=String::from("[");
+        while let Some(row)=rows.next()? {
+            use rusqlite::types::ValueRef;
+            let mut record=serde_json::Map::new();
+            for (i,key) in names.iter().enumerate() {
+                let v=match row.get_ref(i)? {
+                    ValueRef::Integer(n)=>json!(n),
+                    ValueRef::Real(n)=>json!(n),
+                    ValueRef::Text(v)=>json!(std::str::from_utf8(v)?),
+                    ValueRef::Null=>serde_json::Value::Null,
+                    ValueRef::Blob(_)=>anyhow::bail!("Unexpected binary shipment column"),
+                };
+                record.insert(key.clone(),v);
+            }
+            let line=serde_json::to_string(&record)?;
+            ensure!(line.len()<1_500_000,"Shipment exceeds the cloud row limit");
+            if batch.len()>1 && batch.len()+line.len()>512*1024 {
+                batch.push(']');
+                send("shipments").body(batch).send().await?.error_for_status()?;
+                batch="[".into();
+            }
+            if batch.len()>1 {batch.push(',');}
+            batch.push_str(&line);
+        }
+        if batch.len()>1 {
+            batch.push(']');
+            send("shipments").body(batch).send().await?.error_for_status()?;
+        }
+        send("finish").json(&json!({"rows":count,"parts":parts,"bytes":bytes})).send().await?.error_for_status()?;
+        Ok(count)
+    }
+}
+impl Session { pub fn owner_missing(&self)->bool { self.owner.is_empty() } }

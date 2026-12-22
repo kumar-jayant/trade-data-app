@@ -14,3 +14,8 @@ CREATE VIEW IF NOT EXISTS direction_review AS
 CREATE VIEW IF NOT EXISTS repeated_rows AS
  SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY raw_json ORDER BY id) AS rn
  FROM records WHERE length(raw_json)>2) WHERE rn>1;
+CREATE TABLE IF NOT EXISTS td_local (
+ id INTEGER PRIMARY KEY CHECK(id=1), source TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+ workspace TEXT
+);
+INSERT OR IGNORE INTO td_local(id) VALUES(1);

@@ -85,22 +85,18 @@ class MainActivity:ComponentActivity() {
         }
         if(!data.has("owner") || account) {
             var ref by remember { mutableStateOf(data.optString("project")) }
-            var api by remember { mutableStateOf(data.optString("api")) }
-            var email by remember { mutableStateOf("") }
             var password by remember { mutableStateOf("") }
             Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                Text("Connect your CRM",style=MaterialTheme.typography.headlineMedium)
-                Text("Use the same Supabase account as Windows. Changes sync automatically after sign-in.")
-                Field("Project reference",ref){ref=it}
-                Field("Publishable key",api){api=it}
-                Field("Email",email){email=it}
-                OutlinedTextField(password,{password=it},label={Text("Password")},visualTransformation=PasswordVisualTransformation(),singleLine=true)
+                Text("Cloudflare CRM  •  3.1.0",style=MaterialTheme.typography.headlineMedium)
+                Text("Enter the Worker URL and Android pairing key from Cloudflare setup. Saved edits sync when online.")
+                Field("https://name.account.workers.dev",ref){ref=it}
+                OutlinedTextField(password,{password=it},label={Text("Android pairing key")},visualTransformation=PasswordVisualTransformation(),singleLine=true)
                 Button(enabled=!busy,onClick={
-                    val credentials=listOf(ref.trim(),api.trim(),email.trim(),password)
+                    val credentials=listOf(ref.trim(),password.trim())
                     password=""
                     account=false
-                    runJob { Store.login(ctx,credentials[0],credentials[1],credentials[2],credentials[3]);Store.sync(ctx) }
-                }) { Text("Sign in and sync") }
+                    runJob { Store.login(ctx,credentials[0],credentials[1]);Store.sync(ctx) }
+                }) { Text("Connect and sync") }
                 if(data.has("owner")) OutlinedButton(enabled=!busy,onClick={
                     runJob {Store.clear(ctx);JSONObject()}
                 }) {Text("Disconnect and clear synced cache")}

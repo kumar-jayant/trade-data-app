@@ -26,7 +26,7 @@ fun JSONObject.records() = keys().asSequence().map { getJSONObject(it) }.toList(
 fun JSONObject.body() = getJSONObject("body")
 
 // A single encrypted file per installation. All read-modify-write operations
-// share the lock with WorkManager, including refresh-token rotation.
+// share the lock with WorkManager, including offline edits.
 object Store {
     private val mutex = Mutex()
     private const val alias = "companion-cache-1"
@@ -71,20 +71,19 @@ object Store {
         save(ctx,data)
         data
     }
-    private fun request(d:JSONObject,path:String,post:JSONObject?=null,auth:Boolean=true):String {
+    private fun request(d:JSONObject,path:String,post:JSONObject?=null):String {
         val ref=d.getString("project")
-        require(ref.matches(Regex("[a-z0-9]{20}"))) {"Enter the 20-character Supabase project reference"}
-        val conn=URL("https://"+ref+".supabase.co/"+path).openConnection() as HttpsURLConnection
+        require(ref.matches(Regex("https://[a-z0-9-]+[.][a-z0-9-]+[.]workers[.]dev"))) {"Enter your HTTPS workers.dev URL"}
+        val conn=URL(ref+"/v1/"+path).openConnection() as HttpsURLConnection
         try {
             conn.instanceFollowRedirects=false
             conn.connectTimeout=12000
             conn.readTimeout=15000
-            conn.setRequestProperty("apikey",d.getString("api"))
-            if (auth) conn.setRequestProperty("Authorization","Bearer "+d.getString("access_token"))
+            conn.setRequestProperty("Authorization","Bearer "+d.getString("device_key"))
+            if(d.has("owner")) conn.setRequestProperty("X-Workspace",d.getString("owner"))
             if (post!=null) {
                 conn.requestMethod="POST"
                 conn.setRequestProperty("Content-Type","application/json")
-                conn.setRequestProperty("Prefer","resolution=ignore-duplicates")
                 conn.doOutput=true
                 conn.outputStream.use { it.write(post.toString().toByteArray()) }
             }
@@ -92,33 +91,28 @@ object Store {
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally { conn.disconnect() }
     }
-    private fun session(ctx:Context,d:JSONObject,grant:String,body:JSONObject) {
-        val response=JSONObject(request(d,"auth/v1/token?grant_type="+grant,body,false))
-        val owner=response.getJSONObject("user").getString("id")
-        check(!d.has("owner") || owner==d.getString("owner")) {"Sign in with the original account"}
-        d.put("owner",owner).put("access_token",response.getString("access_token"))
-            .put("refresh_token",response.getString("refresh_token"))
-            .put("expires",System.currentTimeMillis()+response.getLong("expires_in")*1000)
-        save(ctx,d)
-    }
-    suspend fun login(ctx:Context,ref:String,api:String,email:String,password:String) = mutex.withLock {
+    suspend fun login(ctx:Context,ref:String,key:String) = mutex.withLock {
         val d=read(ctx)
-        require(!d.has("project") || ref==d.getString("project")) {"Disconnect before changing project"}
-        require(api.startsWith("sb_publishable_")) {"Use a Supabase publishable key"}
-        d.put("project",ref).put("api",api).put("leads",d.leads())
-        session(ctx,d,"password",JSONObject().put("email",email).put("password",password))
+        require(key.matches(Regex("[a-f0-9]{64}"))) {"Use the Android pairing key"}
+        val url=ref.trimEnd('/')
+        val fresh=JSONObject().put("project",url).put("device_key",key)
+        val remote=JSONObject(request(fresh,"session"))
+        require(remote.getString("role")=="android") {"Use the Android key, not the Windows key"}
+        val owner=remote.getString("owner")
+        require(!d.has("owner") || (owner==d.getString("owner") && url==d.getString("project"))) {
+            "Different workspace. Sync pending edits before disconnecting."
+        }
+        fresh.put("owner",owner).put("leads",d.leads())
+        save(ctx,fresh)
     }
-
     suspend fun sync(ctx:Context):JSONObject = mutex.withLock {
         val d=read(ctx)
         if (!d.has("owner")) return@withLock d
-        if (d.getLong("expires") < System.currentTimeMillis()+120000) {
-            session(ctx,d,"refresh_token",JSONObject().put("refresh_token",d.getString("refresh_token")))
-        }
+        check(d.has("device_key")) {"Legacy cache. Sync outstanding edits in the earlier app before migrating."}
         val rows=d.leads()
         for (row in rows.records().filter { it.optBoolean("dirty") && !it.has("conflict") }) {
             val post=JSONObject().put("k",row.getString("key")).put("base",row.getLong("rev")).put("payload",row.body())
-            val rev=request(d,"rest/v1/rpc/save_trade_lead",post).trim().toLong()
+            val rev=request(d,"leads",post).trim().toLong()
             if(rev>0) {
                 row.put("rev",rev).put("dirty",false)
                 save(ctx,d)
@@ -126,18 +120,18 @@ object Store {
         }
         var offset=0
         while (true) {
-            val batch=JSONArray(request(d,"rest/v1/trade_leads?select=key,rev,body&order=key.asc&limit=200&offset="+offset))
+            val batch=JSONArray(request(d,"leads?offset="+offset))
             for (remote in batch.objects()) mergeRemote(rows,remote)
             offset+=batch.length()
-            if(batch.length()<200) break
+            if(batch.length()<40) break
         }
-        val status=JSONArray(request(d,"rest/v1/trade_status?select=state,changed"))
+        val status=JSONArray(request(d,"status"))
         if(status.length()>0) d.put("status",status.getJSONObject(0))
         if(FirebaseApp.getApps(ctx).isNotEmpty()) {
             runCatching {
                 val token=com.google.android.gms.tasks.Tasks.await(FirebaseMessaging.getInstance().token,10,java.util.concurrent.TimeUnit.SECONDS)
                 if(token!=d.optString("device")) {
-                    request(d,"rest/v1/trade_devices",JSONObject().put("token",token))
+                    request(d,"devices",JSONObject().put("token",token))
                     d.put("device",token)
                 }
             }.onFailure { d.remove("device") }

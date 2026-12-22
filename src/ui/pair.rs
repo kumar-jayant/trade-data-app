@@ -37,7 +37,7 @@ impl App {
                         }
                         Err(e) => {
                             p.message=format!("Sync paused. {e}");
-                            if e.downcast_ref::<reqwest::Error>().and_then(|x|x.status()).is_some_and(|s|s.is_client_error()) || e.to_string().contains("different account") {
+                            if p.session.owner_missing() || e.downcast_ref::<reqwest::Error>().and_then(|x|x.status()).is_some_and(|s|s.is_client_error()) || e.to_string().contains("different account") {
                                 p.active=false;
                                 p.session=Session::default();
                                 p.consent=false;
@@ -72,20 +72,18 @@ impl App {
     pub fn show_pair(&mut self,ui:&mut egui::Ui) {
         heading(ui,"Android companion");
         let p=&mut self.pair;
-        muted(ui,"Pair one Windows database with one Supabase account. Raw shipments and browser sessions remain on this PC.");
+        muted(ui,"Cloudflare • Private Windows database and Android companion. Browser sessions stay local.");
         ui.add_space(14.0);
         if !p.message.is_empty() { ui.label(&p.message); }
         if !p.active {
-            card(ui,"Connect to your own project",|ui|{
-                ui.label("Use a test project first. The first successful sign-in binds this database to the account.");
+            card(ui,"Connect to Cloudflare",|ui|{
+                ui.label("Use your own workers.dev URL. The first connection pairs this database with one Worker.");
                 egui::Grid::new("pair").spacing([16.0,10.0]).show(ui,|ui|{
-                    ui.label("Project reference");ui.text_edit_singleline(&mut p.session.project);ui.end_row();
-                    ui.label("Publishable key");ui.text_edit_singleline(&mut p.session.api);ui.end_row();
-                    ui.label("Email");ui.text_edit_singleline(&mut p.session.email);ui.end_row();
-                    ui.label("Password");ui.add(egui::TextEdit::singleline(&mut p.session.password).password(true));ui.end_row();
+                    ui.label("Worker URL");ui.text_edit_singleline(&mut p.session.project);ui.end_row();
+                    ui.label("Windows pairing key");ui.add(egui::TextEdit::singleline(&mut p.session.password).password(true));ui.end_row();
                 });
-                ui.checkbox(&mut p.consent,"Upload CRM leads, notes, people, follow-ups, activities, shipment summaries and collection status to this account.");
-                if ui.add_enabled(p.consent && !p.session.password.is_empty(),egui::Button::new("Sign in and enable sync")).clicked() {
+                ui.checkbox(&mut p.consent,"Upload the complete database including trade and customer records, CRM activity and collection status to my Cloudflare account.");
+                if ui.add_enabled(p.consent && !p.session.password.is_empty(),egui::Button::new("Connect and enable sync")).clicked() {
                     p.active=true;
                     p.next=None;
                     p.message="Connecting…".into();
@@ -93,10 +91,12 @@ impl App {
             });
             return;
         }
+        if p.worker.is_none() { ui.label(&p.session.backup_status); }
         ui.horizontal(|ui|{
             if p.worker.is_some(){ui.spinner();ui.label("Synchronising…");}
             else {
                 if ui.button("Sync now").clicked() {p.next=None;}
+                if ui.button("Back up to D1 now").clicked() { p.session.backup_now=true;p.next=None; }
                 if ui.button("Disconnect").clicked() {*p=Pair::default();}
             }
         });

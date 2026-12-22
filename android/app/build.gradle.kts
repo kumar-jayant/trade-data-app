@@ -12,8 +12,8 @@ android {
         applicationId = "com.tradedata.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 30100
+        versionName = "3.1.0"
     }
     buildFeatures { compose = true }
     compileOptions {
