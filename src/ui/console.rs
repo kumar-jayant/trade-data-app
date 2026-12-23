@@ -354,3 +354,12 @@ pub fn parse_line(line: &str) -> anyhow::Result<(String, Value)> {
     Args::new(&args)?;
     Ok((command.to_owned(), args))
 }
+
+#[test]
+fn parses_commands_and_json_without_shell_interpretation() {
+    let (name, arguments) = parse_line(r#"record.list {"sort":"Amount","order":"asc"}"#).unwrap();
+    assert_eq!(name, "record.list");
+    assert_eq!(arguments["sort"], "Amount");
+    assert!(parse_line("record.list --sort Amount").is_err());
+    assert!(parse_line("record.list []").is_err());
+}

@@ -84,6 +84,7 @@ impl App {
         cc.egui_ctx.set_fonts(fonts);
         let db = Db::open(&db_path()).expect("could not open the database");
         let _ = db.conn.execute("UPDATE searches SET status='interrupted' WHERE status='running'", []);
+        let _ = db.conn.execute("UPDATE agent_requests SET decision='interrupted' WHERE decision='applying'", []);
         let backup_error=db.daily_backup(&crate::settings::data_dir()).err();
         let settings = Settings::load();
         // developer shortcut for screenshots / tests: TDA_PAGE=offline|companies|merges|product|country|compare|collect|settings

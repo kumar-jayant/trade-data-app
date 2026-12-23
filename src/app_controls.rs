@@ -107,7 +107,7 @@ mod windows_impl {
     use std::collections::HashMap;
     use std::time::Instant;
     use windows::{
-        core::PCWSTR,
+        core::BSTR,
         Win32::{
             Foundation::HWND,
             System::Com::{
@@ -382,10 +382,10 @@ mod windows_impl {
                     )?
                     .Collapse()?,
                 "set_value" => {
-                    let value: Vec<u16> = pending.value.encode_utf16().chain([0]).collect();
                     ensure!(!pending.value.contains('\0'), "Invalid control value");
+                    let value = BSTR::from(pending.value.as_str());
                     e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?
-                        .SetValue(PCWSTR(value.as_ptr()))?;
+                        .SetValue(&value)?;
                 }
                 action => {
                     let (horizontal, vertical) = match action {
