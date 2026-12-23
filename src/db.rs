@@ -165,6 +165,7 @@ pub struct Filter {
     pub importer: String,
     pub hs: String,
     pub product: String,
+    pub specification: String,
     /// Either side's country.
     pub country: String,
     pub exporter_country: String,
@@ -228,6 +229,9 @@ impl Filter {
         b.words("r.exporter", &self.exporter);
         b.words("r.importer", &self.importer);
         b.words("r.detail", &self.product);
+        for term in self.specification.split_whitespace() {
+            b.add("EXISTS(SELECT 1 FROM specs s WHERE s.record_id=r.id AND instr(lower(s.label),lower(?))>0)",vec![Value::Text(term.into())]);
+        }
         if !self.hs.trim().is_empty() {
             b.add("r.hs_code LIKE ?", vec![Value::Text(format!("{}%", self.hs.trim()))]);
         }
@@ -445,9 +449,9 @@ impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         if path.exists() && path.metadata()?.len()>0 {
             let pre = Connection::open(path)?;
-            let upgraded: bool = pre.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='companion')",[], |r|r.get(0))?;
+            let upgraded: bool = pre.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('contact_schema','companion') GROUP BY type HAVING count(*)=2)",[], |r|r.get(0))?;
             if !upgraded {
-                let b=path.with_file_name(format!("backup_pre_v4_{}.sqlite",chrono::Local::now().format("%Y%m%d_%H%M%S_%f")));
+                let b=path.with_file_name(format!("backup_pre_v4_320_{}.sqlite",chrono::Local::now().format("%Y%m%d_%H%M%S_%f")));
                 pre.execute("VACUUM INTO ?1",[b.to_string_lossy().as_ref()])?;
             }
         }
@@ -459,6 +463,7 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn);
         conn.execute_batch(include_str!("v4.sql"))?;
+        crate::contacts::migrate(&conn)?;
         Ok(Db { conn })
     }
 
@@ -501,6 +506,7 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn);
         conn.execute_batch(include_str!("v4.sql"))?;
+        crate::contacts::migrate(&conn)?;
         Ok(Db { conn })
     }
 
@@ -663,6 +669,8 @@ impl Db {
                 n += 1;
             }
         }
+        crate::contacts::trade(&tx,Some((search_id,page_no)))?;
+        crate::detail::index(&tx,Some((search_id,page_no)))?;
         tx.execute("UPDATE searches SET pages_done=?2,rows=(SELECT count(*) FROM records WHERE search_id=?1) WHERE id=?1",params![search_id,page_no])?;
         tx.commit()?;
         Ok(n)
@@ -963,7 +971,7 @@ impl Db {
     pub fn list_contacts(&self, company_id: i64) -> Result<Vec<Contact>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, kind, value FROM contacts WHERE company_id=?1 ORDER BY id")?;
+            .prepare("SELECT id, kind, value FROM contacts WHERE company_id=?1 AND person_id=0 AND status='approved' ORDER BY id")?;
         let v = st
             .query_map([company_id], |r| Ok(Contact { id: r.get(0)?, kind: r.get(1)?, value: r.get(2)? }))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -971,11 +979,7 @@ impl Db {
     }
 
     pub fn add_contact(&self, company_id: i64, kind: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO contacts(company_id, kind, value) VALUES (?1, ?2, ?3)",
-            params![company_id, kind, value.trim()],
-        )?;
-        Ok(())
+        self.manual_value(company_id,0,0,kind,value)
     }
 
     pub fn delete_contact(&self, id: i64) -> Result<()> {
@@ -1285,33 +1289,7 @@ impl Db {
     /// and tags freight forwarders / couriers by name. Returns (contacts added, forwarders).
     pub fn extract_contacts_and_forwarders(&self) -> Result<(usize, usize)> {
         let tx = self.conn.unchecked_transaction()?;
-        let mut added = 0;
-        {
-            let mut sel = tx.prepare("SELECT exporter_co, importer_co, raw_json FROM records WHERE raw_json LIKE '%@%' OR raw_json LIKE '%Tel.%'")?;
-            let mut ins = tx.prepare(
-                "INSERT INTO contacts(company_id, kind, value) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM contacts WHERE company_id=?1 AND value=?3)",
-            )?;
-            let mut rows = sel.query([])?;
-            while let Some(r) = rows.next()? {
-                let (ex, im): (i64, i64) = (r.get(0)?, r.get(1)?);
-                let v: serde_json::Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
-                let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                for (co, fields) in [
-                    (ex, [("email", "Exporter Email"), ("phone", "Exporter Tel."), ("address", "Exporter Address")]),
-                    (im, [("email", "lmporter Mailbox"), ("phone", "lmporter Tel."), ("address", "Importer Address")]),
-                ] {
-                    if co == 0 {
-                        continue;
-                    }
-                    for (kind, key) in fields {
-                        let val = get(key);
-                        if val.len() > 3 && val != "N/A" {
-                            added += ins.execute(params![co, kind, val])?;
-                        }
-                    }
-                }
-            }
-        }
+        let added=crate::contacts::trade(&tx,None)?;
         let words = ["LOGISTIC", "FREIGHT", "FORWARD", "SHIPPING", "CARGO", "TRANSITARIO", "EXPRESS", "COURIER", "TRANSPORT", "LINES"];
         let mut flagged = 0;
         {
@@ -1861,13 +1839,12 @@ pub struct Template { pub id: i64, pub name: String, pub subject: String, pub bo
 
 impl Db {
     pub fn list_people(&self, company: i64) -> Result<Vec<Person>> {
-        let mut st = self.conn.prepare("SELECT id, name, role, email, phone FROM people WHERE company_id=?1 ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT p.id,p.name,p.role,coalesce((SELECT value FROM contacts WHERE person_id=p.id AND kind='email' AND status='approved' ORDER BY source='manual' DESC,id LIMIT 1),''),coalesce((SELECT value FROM contacts WHERE person_id=p.id AND kind='phone' AND status='approved' ORDER BY source='manual' DESC,id LIMIT 1),'') FROM people p WHERE company_id=?1 ORDER BY id")?;
         let v = st.query_map([company], |r| Ok(Person { id: r.get(0)?, name: r.get(1)?, role: r.get(2)?, email: r.get(3)?, phone: r.get(4)? }))?.collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
     pub fn add_person(&self, company: i64, p: &Person) -> Result<()> {
-        self.conn.execute("INSERT INTO people(company_id,name,role,email,phone) VALUES(?1,?2,?3,?4,?5)", params![company, p.name.trim(), p.role.trim(), p.email.trim(), p.phone.trim()])?;
-        self.log_activity(company, "Contact added", p.name.trim())
+        self.save_person(company,p)
     }
     pub fn delete_person(&self, id: i64) -> Result<()> { self.conn.execute("DELETE FROM people WHERE id=?1", [id])?; Ok(()) }
     pub fn list_templates(&self) -> Result<Vec<Template>> {

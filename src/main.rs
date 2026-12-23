@@ -13,7 +13,7 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([size.0, size.1])
             .with_min_inner_size([980.0, 600.0])
-            .with_title("Trade Data 3.1.0"),
+            .with_title("Trade Data 3.2.0"),
         ..Default::default()
     };
     eframe::run_native("Trade Data", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))

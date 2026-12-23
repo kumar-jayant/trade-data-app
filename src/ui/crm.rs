@@ -49,12 +49,7 @@ impl App {
                 Act::Status(id, s) => db.set_status(id, &s)?,
                 Act::Quick(id, k, d) => db.quick_action(id, k, d)?,
                 Act::Done(t) => db.finish_task(t)?,
-                Act::AddPerson(c,p) if p.id>0 => {
-                    let changed=db.conn.execute("UPDATE people SET name=?1, role=?2, email=?3, phone=?4 WHERE id=?5 AND company_id=?6",rusqlite::params![p.name,p.role,p.email,p.phone,p.id,c])?;
-                    if changed==0 { anyhow::bail!("Contact changed. Reload the lead."); }
-                    db.log_activity(c,"Contact updated",&p.name)?;
-                }
-                Act::AddPerson(c, p) => db.add_person(c, &p)?,
+                Act::AddPerson(c,p) => db.save_person(c,&p)?,
                 Act::DelPerson(i) => db.delete_person(i)?,
                 Act::Email(c) => db.quick_action(c, "Email opened in mail app", 3)?,
             }
@@ -70,7 +65,7 @@ impl App {
             self.crm.loaded = true;
             self.crm.dirty = false;
             let sel = self.crm.sel;
-            self.crm.signals = sel.and_then(|id|self.db.signals(id).ok()).unwrap_or_default();
+            self.crm.signals = sel.map(|id|format!("{}   {}",self.db.signals(id).unwrap_or_default(),crate::detail::buyer(&self.db.conn,id).unwrap_or_default())).unwrap_or_default();
             self.crm.job = Some(jobs::spawn(&self.ctx, move |db| db.crm_data(sel)));
         }
         let mut finished_sent: Option<i64> = None;
