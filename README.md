@@ -1,4 +1,8 @@
-# Trade Data 3.1.0
+# Trade Data 3.2.0
+
+[Windows enrichment and agent commands](ENRICHMENT.md)
+
+**Upgrade from 3.1** — Sync outstanding mobile edits first. Keep a local backup. Follow the Worker → Windows → Android steps in the setup guide below.
 
 [Cloudflare setup, Android pairing and recovery](cloudflare/README.md)
 

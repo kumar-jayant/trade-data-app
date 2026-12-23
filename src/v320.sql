@@ -18,7 +18,12 @@ CREATE VIEW contact_owner AS
 CREATE INDEX contact_match ON contacts(company_id,kind,norm);
 CREATE INDEX contacts_person ON contacts(person_id,kind,status);
 CREATE TRIGGER remove_person_values AFTER DELETE ON people BEGIN
- DELETE FROM contacts WHERE person_id=old.id AND company_id=old.company_id;
+ DELETE FROM contacts WHERE company_id=old.company_id AND (person_id=old.id OR
+   (kind='person' AND status='approved' AND lower(trim(value))=lower(trim(old.name))));
+END;
+CREATE TRIGGER rename_contact_person AFTER UPDATE OF name ON people WHEN old.name<>new.name BEGIN
+ UPDATE contacts SET value=new.name,norm=lower(trim(new.name)),source='manual',url='',confidence='',observed=date('now')
+   WHERE company_id=old.company_id AND kind='person' AND status='approved' AND lower(trim(value))=lower(trim(old.name));
 END;
 CREATE TABLE specs(record_id INTEGER PRIMARY KEY, label TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TRIGGER clean_specs AFTER DELETE ON records BEGIN DELETE FROM specs WHERE record_id=old.id; END;

@@ -1,4 +1,4 @@
-//! One Windows database paired with a private Cloudflare Worker. CRM sync and complete SQLite snapshots.
+//! One Windows database paired with a private Cloudflare Worker. CRM sync and filtered SQLite snapshots.
 //! No HTTP request runs while a SQLite write transaction is open.
 use crate::{db::Db,contacts::{self,Value}};
 use anyhow::{ensure,Context,Result};
@@ -23,6 +23,17 @@ pub struct Lead {
 #[derive(Clone,Deserialize)]
 struct Remote { key:String,rev:i64,body:Lead }
 
+fn prepare_backup(copy:&Connection)->Result<()>{
+    copy.execute_batch("PRAGMA journal_mode=DELETE;
+        CREATE TEMP TABLE keep_leads AS SELECT id FROM companies WHERE lead_status<>'' AND merged_into IS NULL;
+        DELETE FROM contacts WHERE status<>'approved' OR company_id NOT IN (SELECT id FROM keep_leads);
+        DELETE FROM people WHERE company_id NOT IN (SELECT id FROM keep_leads);
+        DELETE FROM activities WHERE company_id NOT IN (SELECT id FROM keep_leads);
+        DELETE FROM tasks WHERE company_id NOT IN (SELECT id FROM keep_leads);
+        DELETE FROM companion WHERE company_id NOT IN (SELECT id FROM keep_leads);
+        DELETE FROM agent_requests; DELETE FROM enrichment; DROP TABLE keep_leads; VACUUM;")?;
+    Ok(())
+}
 fn restore_value(c:&Connection,co:i64,pid:i64,v:&Value)->Result<()>{
     ensure!(v.status=="approved" && matches!(v.source.as_str(),"manual"|"web"|"trade"),"Invalid contact");
     ensure!(contacts::put(c,co,pid,v,0)?,"Duplicate contact");
@@ -67,7 +78,6 @@ impl Conflict {
             tx.execute("UPDATE companies SET name=?1,lead_status=?2,notes=?3 WHERE id=?4",params![b.name,b.status,b.notes,self.id])?;
             ensure!(b.schema==2,"Older cloud edit. Compare versions and merge on Windows first.");
             tx.execute("DELETE FROM contacts WHERE company_id=? AND status='approved'",[self.id])?;
-            for v in &b.general { restore_value(&tx,self.id,0,v)?; }
             // Keep row IDs on edits. The companion appends, and never reorders, child rows.
             for (table,count) in [("people",b.people.len()),("tasks",b.tasks.len()),("activities",b.activities.len())] {
                 let ids=tx.prepare(&format!("SELECT id FROM {table} WHERE company_id=? ORDER BY id"))?
@@ -95,6 +105,11 @@ impl Conflict {
                                 params![existing,self.id,a.at,a.kind,a.text])?;
                         }
                     }
+                }
+            }
+            for v in &b.general {
+                if v.kind!="person" || b.people.iter().any(|p|p.name.eq_ignore_ascii_case(&v.value)){
+                    restore_value(&tx,self.id,0,v)?;
                 }
             }
         }
@@ -234,10 +249,7 @@ impl Session {
         db.backup_to(&file)?;
         {
             let copy=Connection::open(&file)?;
-            copy.execute_batch("PRAGMA journal_mode=DELETE;
-                DELETE FROM contacts WHERE status<>'approved' OR company_id NOT IN (SELECT id FROM companies WHERE lead_status<>'' AND merged_into IS NULL);
-                DELETE FROM people WHERE company_id NOT IN (SELECT id FROM companies WHERE lead_status<>'' AND merged_into IS NULL);
-                DELETE FROM agent_requests; DELETE FROM enrichment; VACUUM;")?;
+            prepare_backup(&copy)?;
         }
         let url=|p:&str|self.url(&format!("backup/{p}?generation={generation}"));
         let send=|p:&str|self.headers(client.post(url(p)));
@@ -292,3 +304,20 @@ impl Session {
     }
 }
 impl Session { pub fn owner_missing(&self)->bool { self.owner.is_empty() } }
+
+#[test]
+fn backup_excludes_local_enrichment(){
+    let db=Db::open_memory().unwrap();
+    db.conn.execute_batch("INSERT INTO companies(id,name,norm,lead_status) VALUES(1,'Lead','lead','New prospect'),(2,'Local','local','');
+        INSERT INTO people(company_id,name) VALUES(2,'Private');
+        INSERT INTO contacts(company_id,kind,value,status) VALUES(1,'address','Visible','approved'),(1,'address','Pending','pending'),(2,'address','Private','approved');
+        INSERT INTO enrichment(company,state) VALUES(2,'Running');
+        INSERT INTO activities(company_id,text) VALUES(2,'Private');
+        INSERT INTO agent_requests(action) VALUES('export');").unwrap();
+    prepare_backup(&db.conn).unwrap();
+    for table in ["people","enrichment","agent_requests","activities"]{
+        assert_eq!(db.conn.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+    assert_eq!(contacts::all(&db.conn,1).unwrap().len(),1);
+    assert!(contacts::all(&db.conn,2).unwrap().is_empty());
+}

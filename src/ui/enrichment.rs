@@ -232,7 +232,7 @@ impl Editor {
                 }else{ui.strong("Company");}
                 if ui.small_button("+ Value").clicked(){self.pid=pid;self.field=0;self.text.clear();self.kind="email".into();}
             });
-            for v in values.iter().filter(|v|v.status=="approved" && v.person==pid){
+            for v in values.iter().filter(|v|v.status=="approved" && v.person==pid && v.kind!="person"){
                 ui.horizontal_wrapped(|ui|{
                     ui.label(format!("{}   {}",v.kind,v.value));
                     ui.weak(format!("{} {} {}",v.source,v.date,v.confidence));
@@ -242,8 +242,8 @@ impl Editor {
                         ui.hyperlink_to("Call",format!("tel:{}",v.value));
                         ui.hyperlink_to("WhatsApp",format!("https://wa.me/{}",digits.strip_prefix("00").unwrap_or(&digits)));
                     }
-                    if v.kind=="email"{ui.hyperlink_to("Email",format!("mailto:{}",v.value));}
-                    if v.kind!="person" && ui.small_button("Edit").clicked(){self.pid=pid;self.field=v.id;self.kind=v.kind.clone();self.text=v.value.clone();}
+                    if v.kind=="email"{ui.hyperlink_to("Email",format!("mailto:{}",crate::db::pct_encode(&v.value)));}
+                    if ui.small_button("Edit").clicked(){self.pid=pid;self.field=v.id;self.kind=v.kind.clone();self.text=v.value.clone();}
                     if ui.small_button("Delete").clicked(){delete=Some(v.id);}
                 });
             }

@@ -73,11 +73,14 @@ pub fn migrate(c:&Connection)->Result<()> {
     if c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='contact_schema')",[],|r|r.get::<_,bool>(0))?{return Ok(())}
     let tx=c.unchecked_transaction()?;
     tx.execute_batch(include_str!("v320.sql"))?;
-    let old=tx.prepare("SELECT id,kind,value FROM contacts")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let old=tx.prepare("SELECT id,coalesce(kind,'other'),coalesce(value,'') FROM contacts")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id,k,s) in old {
         let key=normalize(&k,&s).unwrap_or_else(|_|s.to_lowercase());
         tx.execute("UPDATE contacts SET norm=?,observed=?,source='manual' WHERE id=?",params![key,today(),id])?;
     }
+    tx.execute_batch("INSERT INTO people(company_id,name) SELECT company_id,trim(value) FROM contacts v
+        WHERE kind='person' AND trim(value)<>'' AND NOT EXISTS(SELECT 1 FROM people p WHERE p.company_id=v.company_id AND lower(p.name)=lower(trim(v.value)))
+        GROUP BY company_id,lower(trim(value))")?;
     let people=tx.prepare("SELECT id,company_id,coalesce(email,''),coalesce(phone,'') FROM people")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id,co,email,phone) in people {
         for (k,v) in [("email",email),("phone",phone)] {

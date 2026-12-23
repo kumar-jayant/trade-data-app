@@ -11,7 +11,7 @@ collection status | collection start | collection stop
 export --type lead|opportunity
 enrich doctor
 enrich next --type lead|opportunity [--limit 10]
-enrich page --job ID --url https://... 
+enrich page --job ID --url https://...
 enrich submit --job ID --file result.json
 enrich fail --job ID --reason CAPTCHA|LOGIN|BLOCKED|TIMEOUT|NETWORK|TERMS|ERROR
 Windows approves export and collection. Queue enrichment on Windows first.

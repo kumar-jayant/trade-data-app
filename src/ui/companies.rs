@@ -189,7 +189,7 @@ impl App {
                                 .selected_text(self.companies.contact_kind.clone())
                                 .width(80.0)
                                 .show_ui(ui, |ui| {
-                                    for k in ["email", "phone", "address", "website", "person", "other"] {
+                                    for k in ["email", "phone", "address", "website", "other"] {
                                         ui.selectable_value(&mut self.companies.contact_kind, k.to_string(), k);
                                     }
                                 });
@@ -313,8 +313,10 @@ impl App {
             }
             Act::AddContact => {
                 let (k, v) = (self.companies.contact_kind.clone(), self.companies.contact_value.clone());
-                let _ = self.db.add_contact(id, &k, &v);
-                self.companies.contact_value.clear();
+                match self.db.add_contact(id, &k, &v) {
+                    Ok(())=>self.companies.contact_value.clear(),
+                    Err(e)=>self.toast(e.to_string()),
+                }
                 if let Some(d) = &mut self.companies.detail {
                     d.contacts = self.db.list_contacts(id).unwrap_or_default();
                 }

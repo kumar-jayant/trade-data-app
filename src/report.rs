@@ -19,7 +19,7 @@ pub struct Items {
 
 fn is_contact_key(k: &str) -> bool {
     let k = k.to_lowercase();
-    ["mail", "phone", "tel", "contact", "fax", "website", "linkedin"].iter().any(|w| k.contains(w))
+    ["mail", "phone", "tel", "contact", "fax", "website", "linkedin", "address"].iter().any(|w| k.contains(w))
 }
 
 /// Copy of the database with contact data removed (for sharing).
@@ -58,7 +58,7 @@ pub fn export(db: &Db, out: &Path, it: &Items, s: &Settings) -> Result<String> {
     let mut z = zip::ZipWriter::new(f);
     let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut included: Vec<&str> = vec![];
-    let mut put = |z: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]| -> Result<()> {
+    let put = |z: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]| -> Result<()> {
         z.start_file(name, o)?;
         z.write_all(data)?;
         Ok(())
