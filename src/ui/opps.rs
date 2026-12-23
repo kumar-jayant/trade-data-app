@@ -55,6 +55,10 @@ impl App {
                     Err(e) => self.opps.err=Some(e.to_string())
                 }
             }
+            if ui.button("Export Opportunities").on_hover_text("Selected buyers or all opportunities if none selected").clicked(){
+                let ids=self.opps.chosen.iter().copied().collect::<Vec<_>>();
+                self.export_directory(false,&ids);
+            }
             if ui.button("Clear selection").clicked() { self.opps.chosen.clear(); }
         });
         if let Some(e) = &self.opps.err { ui.colored_label(WARN, e); }
@@ -105,5 +109,17 @@ impl App {
         }
         if let Some(id) = open { self.open_company(id); }
         if let Some(id) = add { self.crm_do(super::crm::Act::Add(id)); }
+    }
+}
+
+impl App {
+    pub(super) fn export_directory(&mut self,leads:bool,ids:&[i64]){
+        let name=if leads{"Leads"}else{"Opportunities"};
+        let Some(path)=rfd::FileDialog::new().add_filter("Excel",&["xlsx"]).add_filter("CSV",&["csv"])
+            .set_file_name(format!("{name}.xlsx")).save_file() else{return};
+        match crate::export::directory(&self.db,leads,ids,&path){
+            Ok(n)=>self.toast(&format!("Exported {n} rows")),
+            Err(e)=>self.toast(&e.to_string()),
+        }
     }
 }

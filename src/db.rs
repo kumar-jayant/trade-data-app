@@ -230,6 +230,10 @@ impl Filter {
         b.words("r.importer", &self.importer);
         b.words("r.detail", &self.product);
         for term in self.specification.split_whitespace() {
+            if term.eq_ignore_ascii_case("basmati") {
+                b.add("EXISTS(SELECT 1 FROM specs s,json_each(s.data) t WHERE s.record_id=r.id AND t.value='Basmati')",vec![]);
+                continue;
+            }
             b.add("EXISTS(SELECT 1 FROM specs s WHERE s.record_id=r.id AND instr(lower(s.label),lower(?))>0)",vec![Value::Text(term.into())]);
         }
         if !self.hs.trim().is_empty() {

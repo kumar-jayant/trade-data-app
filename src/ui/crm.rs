@@ -85,6 +85,7 @@ impl App {
         }
         if let Some(c) = finished_sent { self.crm_do(Act::Quick(c, "Email sent via Gmail", 3)); }
         heading(ui, "CRM");
+        if ui.button("Export Leads").clicked(){self.export_directory(true,&[]);}
         muted(ui, "Start from Opportunities: press the + button on a buyer. Actions record the date automatically.");
         if let Some(e) = &self.crm.err { ui.colored_label(WARN, e); }
         let mut acts: Vec<Act> = Vec::new();

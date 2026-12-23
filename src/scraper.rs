@@ -266,7 +266,10 @@ async fn collect(
         {
             return Err(anyhow!("stopped"));
         }
-        page.goto(search_url.as_str()).await?;
+        if state(&page).await.is_none_or(|s|s.login!=Some(true)) {
+            ctx.log("Restoring the search page after login.");
+            page.goto(search_url.as_str()).await?;
+        }
     }
 
     // 2. fill the form and search
@@ -334,6 +337,7 @@ async fn collect(
         // polite pause, then next page
         let (lo, hi) = (settings.min_delay_s.max(0.0), settings.max_delay_s.max(settings.min_delay_s));
         let pause = if hi > lo { rand::thread_rng().gen_range(lo..hi) } else { lo };
+        ctx.log(format!("Page {} saved. Waiting {pause:.1}s.",*next_page));
         tokio::time::sleep(Duration::from_secs_f64(pause)).await;
 
         let target = *next_page + 1;
@@ -358,6 +362,8 @@ fn validate(p: &SearchParams) -> Result<()> {
 
 // A visible challenge requires a human. Observe only its disappearance.
 async fn wait_human(ctx: &Ctx, page: &Page) -> Result<()> {
+    let start=std::time::Instant::now();
+    ctx.log("CAPTCHA detected. Waiting for manual verification.");
     ctx.send(Event::NeedUser("Solve the CAPTCHA in Chromium. Collection resumes automatically.".into()));
     let mut missing=0;
     loop {
@@ -366,7 +372,7 @@ async fn wait_human(ctx: &Ctx, page: &Page) -> Result<()> {
         match state(page).await {
             Some(s) if s.captcha => missing=0,
             Some(s) if s.login==Some(true) => {
-                ctx.log("Verification complete. Checking saved position.");
+                ctx.log(format!("Verification complete after {}s. Checking saved position.",start.elapsed().as_secs()));
                 return Ok(());
             }
             _ => {
@@ -384,35 +390,30 @@ async fn wait_human(ctx: &Ctx, page: &Page) -> Result<()> {
 
 async fn wait_for_table(ctx: &Ctx, page: &Page) -> Result<PageState> {
     let mut empty_ticks = 0;
-    let mut verified = false;
-    let mut retry_available = true;
+    let mut retry=false;
     loop {
-        for tick in 0..60 {
+        for _ in 0..60 {
             if ctx.stop_requested() { return Err(anyhow!("stopped")); }
             tokio::time::sleep(Duration::from_millis(500)).await;
             if let Some(s) = state(page).await {
-                if s.captcha { wait_human(ctx,page).await?; verified = true; continue; }
+                if s.captcha { wait_human(ctx,page).await?; empty_ticks=0; continue; }
                 if s.login == Some(false) {
                     if !ctx.ask("Log in again and press Continue.").await { return Err(anyhow!("stopped")); }
-                    verified = true;
+                    empty_ticks=0;
                     continue;
                 }
                 if !s.busy && s.rows > 0 && s.page == 1 { return Ok(s); }
                 empty_ticks = if s.empty { empty_ticks+1 } else { 0 };
                 if empty_ticks >= 2 { return Ok(s); }
-                if tick==30 && retry_available && !s.busy && !s.empty {
-                    ctx.log("No response yet. Retrying once.");
-                    retry_available=false;
-                    verified=true;
-                }
-                if verified && !s.busy && tick > 1 {
+                if retry && !s.busy && !s.empty {
+                    ctx.log("Retrying search after confirmation.");
                     page.evaluate("document.querySelector('button.search-btn')?.click()").await?;
-                    verified = false;
+                    retry=false;
                 }
             }
         }
-        if !ctx.ask("No confirmed response after 30 seconds. Check Chromium and press Continue.").await { return Err(anyhow!("stopped")); }
-        verified = true;
+        if !ctx.ask("No confirmed response after 30 seconds. Check Chromium and press Continue to retry the search.").await { return Err(anyhow!("stopped")); }
+        retry=true;
     }
 }
 
@@ -447,6 +448,7 @@ async fn wait_target(ctx: &Ctx, page: &Page, target: u32, previous: &str, direct
             if let Some(s) = state(page).await {
                 if s.page == target && s.rows > 0 && s.fp != previous && !s.busy && !s.captcha && s.login != Some(false) { return Ok(s); }
                 if !s.captcha && !s.busy && s.login != Some(false) {
+                    ctx.log(format!("Requesting page {target}, attempt {}",attempts+1));
                     if let Err(e) = navigate(page,target,direct || attempts > 0).await { ctx.log(format!("Navigation failed: {e}")); }
                 }
             }
@@ -459,7 +461,16 @@ async fn wait_target(ctx: &Ctx, page: &Page, target: u32, previous: &str, direct
             if let Some(s) = state(page).await {
                 if s.captcha {
                     wait_human(ctx,page).await?;
-                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    // Allow a delayed response to settle before any new navigation.
+                    for _ in 0..8 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if ctx.stop_requested(){return Err(anyhow!("stopped"))}
+                        if let Some(check)=state(page).await {
+                            if check.captcha || check.login==Some(false){break}
+                            if !check.busy && check.page==target && check.rows>0 && check.fp!=previous {return Ok(check)}
+                        }
+                    }
+                    ctx.log(format!("Rechecking target {target} before retry."));
                     attempts = 1;
                     break;
                 }

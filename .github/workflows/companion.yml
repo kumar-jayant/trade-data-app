@@ -38,7 +38,7 @@ jobs:
           node test.mjs
       - uses: actions/upload-artifact@v4
         with:
-          name: trade-data-cloudflare-3.1.0
+          name: trade-data-cloudflare-3.2.0
           path: |
             cloudflare/setup.mjs
             cloudflare/recover.mjs
