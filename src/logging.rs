@@ -34,6 +34,10 @@ pub struct Event {
     pub count:Option<usize>,
     pub duration_ms:Option<u64>,
     pub code:Option<String>,
+    #[serde(default)]
+    pub batch:Option<String>,
+    #[serde(default)]
+    pub job:Option<i64>,
 }
 
 pub fn event(module:&'static str,action:&'static str,success:bool,count:Option<usize>,code:Option<&'static str>){
@@ -42,11 +46,22 @@ pub fn event(module:&'static str,action:&'static str,success:bool,count:Option<u
 
 pub fn timed_event(module:&'static str,action:&'static str,success:bool,count:Option<usize>,
     duration:Option<std::time::Duration>,code:Option<&'static str>){
+    activity_event(module,action,success,count,duration,code,None,None);
+}
+
+pub fn enrichment_event(action:&'static str,success:bool,count:Option<usize>,duration:Option<std::time::Duration>,
+    code:Option<&'static str>,batch:&str,job:Option<i64>){
+    activity_event("enrichment",action,success,count,duration,code,Some(batch),job);
+}
+
+fn activity_event(module:&'static str,action:&'static str,success:bool,count:Option<usize>,
+    duration:Option<std::time::Duration>,code:Option<&'static str>,batch:Option<&str>,job:Option<i64>){
     let event=Event {
         id:format!("{:016x}",rand::random::<u64>()),
         time:chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,false),
         version:env!("CARGO_PKG_VERSION").into(),session:SESSION.clone(),module:module.into(),action:action.into(),
         success,count,duration_ms:duration.map(|d|d.as_millis() as u64),code:code.map(str::to_owned),
+        batch:batch.map(str::to_owned),job,
     };
     let Ok(_guard)=EVENTS.lock() else{return};
     let path=crate::settings::data_dir().join("activity.jsonl");

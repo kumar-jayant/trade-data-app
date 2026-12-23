@@ -94,6 +94,8 @@ pub fn export(db: &Db, out: &Path, it: &Items, s: &Settings) -> Result<String> {
                 event.time.truncate(10);
                 event.id.clear();
                 event.session.clear();
+                event.batch=None;
+                event.job=None;
             }
         }
         put(&mut z,"logs/activity.json",&serde_json::to_vec_pretty(&events)?)?;

@@ -44,6 +44,7 @@ impl App {
             self.tools.exclude_text = self.settings.exclude_words.join(", ");
         }
         heading(ui, "Clean up");
+        if ui.button("Review contacts from shipment Detail").clicked(){self.page=super::Page::DetailReview;}
         muted(ui, "One click tidies everything you have collected. Nothing is deleted; hidden rows can be shown again.");
         ui.add_space(10.0);
         card(ui, "Step 1  Run the clean-up", |ui| {

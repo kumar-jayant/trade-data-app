@@ -333,6 +333,14 @@ impl App {
                 }
             }
             Some(DetailAction::Company(id)) => self.open_company(id),
+            Some(DetailAction::ReviewContacts(id))=>{
+                if crate::detail_contacts::index_record(&self.db.conn,id).is_err(){
+                    self.toast("Could not scan this shipment. Try again.");
+                }else{
+                    self.detail_review.set_scope(crate::detail_contacts::Scope::Record(id));
+                    self.page=super::Page::DetailReview;
+                }
+            }
             None => {}
         }
     }
@@ -343,12 +351,14 @@ enum DetailAction {
     Save,
     Sample(Option<bool>),
     Company(i64),
+    ReviewContacts(i64),
 }
 
 fn detail_panel(ui: &mut egui::Ui, d: &mut Detail) -> Option<DetailAction> {
     let mut act = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(record_code(d.rec.id)).size(18.0).strong());
+        if ui.small_button("Review Detail contacts").clicked(){act=Some(DetailAction::ReviewContacts(d.rec.id));}
         if ui.small_button("Close").clicked() {
             act = Some(DetailAction::Close);
         }

@@ -56,6 +56,7 @@ impl App {
                 crate::logging::event("enrichment","refresh_requested",true,None,None);
             }
             if ui.button("Queue diagnostics").clicked(){s.diagnostics=!s.diagnostics;}
+            if ui.button("Review Detail contacts").clicked(){self.page=super::Page::DetailReview;}
             if s.task.is_some(){ui.spinner();}
         });
         if s.diagnostics {
@@ -63,6 +64,11 @@ impl App {
             if s.queue_report.is_none(){s.queue_report=enrich::diagnostics(&self.db).ok();}
             match &s.queue_report {
                 Some(stats)=>{
+                    ui.label(format!("Desktop database schema {}",stats["desktop_schema"]));
+                    if let Some(timestamp)=stats["last_success"].as_i64().and_then(|value|chrono::DateTime::from_timestamp(value,0)){
+                        ui.label(format!("Last completed research {}",timestamp.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")));
+                    }
+                    if let Some(code)=stats["last_error"].as_str(){ui.label(format!("Last error {code}"));}
                     for scope in ["lead","opportunity"] {
                         if let Some(counts)=stats[scope].as_object() {
                             let summary=counts.iter().map(|(state,n)|format!("{state} {n}")).collect::<Vec<_>>().join(" · ");

@@ -9,6 +9,7 @@ use std::sync::{
 
 #[derive(Default)]
 pub struct DetailReview {
+    scope: detail_contacts::Scope,
     job: Option<jobs::Job<String>>,
     notice: Option<String>,
     error: Option<String>,
@@ -28,6 +29,17 @@ pub struct DetailReview {
     new_person: String,
 }
 
+impl DetailReview {
+    pub(super) fn set_scope(&mut self, scope: detail_contacts::Scope) {
+        self.scope = scope;
+        self.after = 0;
+        self.candidates = None;
+        self.expanded = None;
+        self.bulk = None;
+        self.status = None;
+    }
+}
+
 impl Drop for DetailReview {
     fn drop(&mut self) {
         self.scan_cancel.store(true, Ordering::Relaxed);
@@ -39,6 +51,19 @@ impl App {
         let state = &mut self.detail_review;
         let was_busy = state.job.is_some();
         let busy = jobs::poll(&mut state.job, &mut state.notice, &mut state.error);
+        let scope = match state.scope {
+            detail_contacts::Scope::Record(id) => Some(crate::db::record_code(id)),
+            detail_contacts::Scope::Company(id) => Some(format!("Company #{id}")),
+            detail_contacts::Scope::All => None,
+        };
+        if let Some(scope) = scope {
+            ui.horizontal(|ui| {
+                ui.label(scope);
+                if ui.button("Show all shipments").clicked() {
+                    state.set_scope(detail_contacts::Scope::All);
+                }
+            });
+        }
         if was_busy && !busy {
             state.candidates = None;
         }
@@ -131,6 +156,7 @@ impl App {
                 &self.db,
                 state.after,
                 state.status.unwrap_or("pending"),
+                state.scope,
             ) {
                 Ok(candidates) => state.candidates = Some(candidates),
                 Err(_) => {
@@ -512,6 +538,8 @@ pub struct Activity {
     from: String,
     to: String,
     session: String,
+    batch: String,
+    job: String,
     outcome: u8,
     confirm_clear: bool,
     notice: String,
@@ -571,6 +599,8 @@ impl App {
                 (&mut state.from, "From YYYY-MM-DD"),
                 (&mut state.to, "To YYYY-MM-DD"),
                 (&mut state.session, "Session"),
+                (&mut state.batch, "Batch ID"),
+                (&mut state.job, "Job ID"),
             ] {
                 ui.add(
                     egui::TextEdit::singleline(field)
@@ -593,6 +623,18 @@ impl App {
                     && (state.to.is_empty() || date <= state.to.as_str())
                     && event.module.contains(state.module.trim())
                     && event.session.contains(state.session.trim())
+                    && event
+                        .batch
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(state.batch.trim())
+                    && (state.job.trim().is_empty()
+                        || state
+                            .job
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .is_some_and(|id| event.job == Some(id)))
                     && (state.outcome == 0 || (state.outcome == 1) == event.success)
                     && (event.action.contains(&search)
                         || event

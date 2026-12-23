@@ -124,7 +124,12 @@ pub fn diagnostics(db:&Db)->Result<serde_json::Value>{
         let (scope,state,n)=row?;
         if scope=="lead" {lead.insert(state,n);} else {opp.insert(state,n);}
     }
-    Ok(json!({"desktop_schema":schema,"lead":lead,"opportunity":opp}))
+    let last_success:Option<i64>=db.conn.query_row(
+        "SELECT max(completed_at) FROM enrichment WHERE state IN ('Completed','Review','Needs check','Partial','Not found')",[],|r|r.get(0))?;
+    let last_error:Option<String>=db.conn.query_row(
+        "SELECT CASE WHEN reason IN ('CAPTCHA','LOGIN','BLOCKED','TIMEOUT','NETWORK','TERMS','AI_LIMIT','AI_AUTH','INVALID_RESULT','AI_PROCESS')
+            THEN reason ELSE 'ERROR' END FROM enrichment WHERE state='Failed' ORDER BY completed_at DESC,id DESC LIMIT 1",[],|r|r.get(0)).optional()?;
+    Ok(json!({"desktop_schema":schema,"lead":lead,"opportunity":opp,"last_success":last_success,"last_error":last_error}))
 }
 pub fn control(db:&Db,ids:&[i64],cmd:&str)->Result<()> {
     let (set,states)=match cmd {
@@ -159,11 +164,11 @@ pub fn next_in_batch(db:&Db,lead:bool,limit:usize,batch:&str)->Result<Vec<serde_
             tx.execute("UPDATE enrichment SET state='Completed',last_run=date('now'),lease='',active=0,completed_at=unixepoch() WHERE company=?",[id])?;
             continue;
         }
-        let (job,pages,pause):(String,i64,i64)=tx.query_row("UPDATE enrichment SET state='Running',lease=lower(hex(randomblob(16))),touched=unixepoch(),attempt=attempt+1
-            WHERE company=? RETURNING lease,page_limit-pages,pause_ms",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (job,pages,pause,queue_id):(String,i64,i64,i64)=tx.query_row("UPDATE enrichment SET state='Running',lease=lower(hex(randomblob(16))),touched=unixepoch(),attempt=attempt+1
+            WHERE company=? RETURNING lease,page_limit-pages,pause_ms,id",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let known=contacts::all(&tx,id)?.into_iter().filter(|v|v.status=="approved").map(|v|json!([v.kind,v.value])).collect::<Vec<_>>();
         let people=tx.prepare("SELECT name,role FROM people WHERE company_id=?")?.query_map([id],|r|Ok([r.get::<_,String>(0)?,r.get::<_,String>(1)?]))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        out.push(json!({"job_id":job,"company_id":id,"name":row.name,"country":row.country,"product":row.product,
+        out.push(json!({"job_id":job,"queue_id":queue_id,"company_id":id,"name":row.name,"country":row.country,"product":row.product,
             "known":known,"people":people,"missing":row.missing,"pages":pages,"pause_ms":pause}));
     }
     tx.commit()?;

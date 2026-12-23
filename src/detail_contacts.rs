@@ -74,6 +74,10 @@ pub fn index_page(c: &Connection, search: i64, page: i64) -> Result<usize> {
     index(c, "search_id=?1 AND page_no=?2", params![search, page])
 }
 
+pub fn index_record(c: &Connection, record: i64) -> Result<usize> {
+    index(c, "id=?", [record])
+}
+
 fn index(c: &Connection, filter: &str, args: impl rusqlite::Params) -> Result<usize> {
     let mut statement = c.prepare(&format!(
         "SELECT id,coalesce(detail,'') FROM records WHERE {filter}"
@@ -166,7 +170,25 @@ impl Candidate {
     }
 }
 
-pub fn candidates(db: &Db, after: i64, status: &str) -> Result<Vec<Candidate>> {
+#[derive(Clone, Copy, Default)]
+pub enum Scope {
+    #[default]
+    All,
+    Record(i64),
+    Company(i64),
+}
+
+pub fn candidates(db: &Db, after: i64, status: &str, scope: Scope) -> Result<Vec<Candidate>> {
+    let record = if let Scope::Record(id) = scope {
+        Some(id)
+    } else {
+        None
+    };
+    let company = if let Scope::Company(id) = scope {
+        Some(id)
+    } else {
+        None
+    };
     let mut statement = db.conn.prepare(
         "SELECT dc.id,dc.record_id,dc.kind,dc.value,b.id,b.name,s.id,s.name,
         coalesce(r.detail,''),coalesce(r.trade_date,''),coalesce(r.hs_code,''),dc.status,dc.norm,
@@ -175,10 +197,11 @@ pub fn candidates(db: &Db, after: i64, status: &str) -> Result<Vec<Candidate>> {
         LEFT JOIN contact_owner bo ON bo.id=r.importer_co LEFT JOIN companies b ON b.id=bo.owner
         LEFT JOIN contact_owner so ON so.id=r.exporter_co LEFT JOIN companies s ON s.id=so.owner
         LEFT JOIN products p ON p.id=r.product_id
-        WHERE dc.status=?1 AND dc.id>?2 ORDER BY dc.id LIMIT 100",
+        WHERE dc.status=?1 AND dc.id>?2 AND (?3 IS NULL OR r.id=?3)
+        AND (?4 IS NULL OR b.id=?4 OR s.id=?4 OR dc.company_id=?4) ORDER BY dc.id LIMIT 100",
     )?;
     let items = statement
-        .query_map(params![status, after], |r| {
+        .query_map(params![status, after, record, company], |r| {
             Ok(Candidate {
                 id: r.get(0)?,
                 record: r.get(1)?,
@@ -350,14 +373,16 @@ mod tests {
             INSERT INTO records(id,importer_co,exporter_co,detail) VALUES(1,1,4,'Importer contact: info@example.com');
             INSERT INTO records(id,importer_co,exporter_co,detail) VALUES(2,1,4,'Email: unsure@example.com');").unwrap();
         assert_eq!(backfill(&db, 10, false).unwrap(), (2, false));
-        let rows = candidates(&db, 0, "pending").unwrap();
+        let rows = candidates(&db, 0, "pending", Scope::All).unwrap();
         assert!(eligible(&db, &rows[0], 3).unwrap());
         assert!(!eligible(&db, &rows[0], 4).unwrap());
         assert!(!eligible(&db, &rows[1], 3).unwrap());
         assert!(review(&db, rows[0].id, Some(3)).unwrap());
         assert!(review(&db, rows[1].id, None).unwrap());
         backfill(&db, 10, true).unwrap();
-        assert!(candidates(&db, 0, "pending").unwrap().is_empty());
+        assert!(candidates(&db, 0, "pending", Scope::All)
+            .unwrap()
+            .is_empty());
         let contacts = contacts::all(&db.conn, 3).unwrap();
         assert_eq!(contacts[0].source, "trade");
         assert_eq!(contacts[0].value, "info@example.com");

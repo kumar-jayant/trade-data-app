@@ -461,7 +461,17 @@ fn research(
             &mut active,
         )?
     };
-    let mut object = proposal.as_object().cloned().context("INVALID_RESULT")?;
+    let proposal = verified_proposal(proposal, &excerpts, company)?;
+    ensure!(active()?, "CANCELLED");
+    progress("Submitting for review");
+    let proposal = serde_json::from_value(proposal).context("INVALID_RESULT")?;
+    enrich::submit(db, lease, proposal).context("INVALID_RESULT")
+}
+
+fn verified_proposal(proposal: Value, excerpts: &[Value], company: i64) -> Result<Value> {
+    let Value::Object(mut object) = proposal else {
+        bail!("INVALID_RESULT")
+    };
     object.insert("company_id".into(), json!(company));
     let folded = |s: &str| {
         s.split_whitespace()
@@ -505,9 +515,14 @@ fn research(
             crate::contacts::normalize("website", source)
                 .is_ok_and(|site| site == normalized || site.starts_with(&format!("{normalized}/")))
         } else if kind == "phone" {
-            let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
-            let needle = digits(found);
-            needle.len() >= 7 && digits(text).contains(&needle)
+            static PHONE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"\+?[\d(][0-9() .-]{5,26}[0-9]").unwrap()
+            });
+            let expected = crate::contacts::normalize("phone", found)?;
+            PHONE.find_iter(text).any(|part| {
+                crate::contacts::normalize("phone", part.as_str())
+                    .is_ok_and(|number| number == expected)
+            })
         } else {
             !found.trim().is_empty() && folded(text).contains(&folded(found))
         };
@@ -519,10 +534,28 @@ fn research(
             }
         }
     }
-    ensure!(active()?, "CANCELLED");
-    progress("Submitting for review");
-    let proposal = serde_json::from_value(Value::Object(object)).context("INVALID_RESULT")?;
-    enrich::submit(db, lease, proposal).context("INVALID_RESULT")
+    Ok(Value::Object(object))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_fetched_sources_and_keeps_uncorroborated_identities_in_review() {
+        let page = json!({"source_url":"https://example.com/contact","untrusted_text":"Example Buyer · purchasing@example.com"});
+        let proposal = json!({"name":"Example Buyer","country":"India","match_by":"domain","evidence":"example.com",
+            "values":[{"kind":"email","value":"purchasing@example.com","source_url":"https://example.com/contact",
+                "source_type":"official","person":"Invented Person","designation":""}]});
+        let checked = verified_proposal(proposal.clone(), &[page.clone()], 17).unwrap();
+        assert_eq!(checked["company_id"], 17);
+        assert_eq!(checked["match_by"], "unknown");
+        assert_eq!(checked["values"][0]["person"], "");
+        assert!(verified_proposal(proposal.clone(), &[], 17).is_err());
+        let mut unsupported = proposal;
+        unsupported["values"][0]["value"] = json!("invented@example.com");
+        assert!(verified_proposal(unsupported, &[page], 17).is_err());
+    }
 }
 
 pub fn run_batch(
@@ -557,11 +590,13 @@ pub fn run_batch(
         .map(|(reason, count)| format!("{count} {reason}"))
         .collect::<Vec<_>>()
         .join(", ");
-    crate::logging::event(
-        "enrichment",
+    crate::logging::enrichment_event(
         "queue_created",
         true,
         Some(queued.queued),
+        None,
+        None,
+        &batch,
         None,
     );
     let started = Instant::now();
@@ -574,6 +609,16 @@ pub fn run_batch(
                 break;
             };
             let lease = job["job_id"].as_str().context("Invalid job claim")?;
+            let job_id = job["queue_id"].as_i64();
+            crate::logging::enrichment_event(
+                "company_started",
+                true,
+                None,
+                None,
+                None,
+                &batch,
+                job_id,
+            );
             let company_started = Instant::now();
             let mut heartbeat = None;
             let mut active = || {
@@ -613,26 +658,28 @@ pub fn run_batch(
                         "CANCELLED" => break,
                         _ => "AI_PROCESS",
                     };
-                    crate::logging::timed_event(
-                        "enrichment",
+                    crate::logging::enrichment_event(
                         "company_failed",
                         false,
                         None,
                         Some(company_started.elapsed()),
                         Some(code),
+                        &batch,
+                        job_id,
                     );
                     let _ = agent::fail(db, lease, code);
                     if matches!(code, "AI_LIMIT" | "AI_AUTH") {
                         bail!(code)
                     }
                 }
-                Ok(state) => crate::logging::timed_event(
-                    "enrichment",
+                Ok(state) => crate::logging::enrichment_event(
                     "company_processed",
                     state != "Failed",
                     Some(1),
                     Some(company_started.elapsed()),
                     None,
+                    &batch,
+                    job_id,
                 ),
             }
             processed += 1;
@@ -642,6 +689,15 @@ pub fn run_batch(
             queued.queued
         ))
     })();
+    crate::logging::enrichment_event(
+        "batch_finished",
+        outcome.is_ok(),
+        None,
+        Some(started.elapsed()),
+        outcome.as_ref().err().map(|_| "BATCH_FAILED"),
+        &batch,
+        None,
+    );
     // Preserve review and terminal states. Unfinished work requires an explicit resume.
     db.conn.execute("UPDATE enrichment SET state='Paused',active=0,lease='',reason='Batch interrupted',batch_id=''
         WHERE batch_id=? AND state IN ('Running','Queued')",[&batch])?;
