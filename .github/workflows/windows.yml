@@ -13,19 +13,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check the application
+        run: cargo check --locked
       - name: Unit tests
-        run: cargo test --lib
-      - name: Build release exe
-        run: cargo build --release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: trade-data-windows
-          path: |
-            target/release/trade_data_app.exe
-            target/release/trade-agent.exe
+        run: cargo test --locked --lib
       - name: Exercise collection in Chrome against the local mock
         timeout-minutes: 6
         run: |
           $env:TDA_CHROMIUM = "C:\Program Files\Google\Chrome\Application\chrome.exe"
           if (!(Test-Path $env:TDA_CHROMIUM)) { throw "Chrome is missing" }
-          cargo test --test mock_site -- --nocapture
+          cargo test --locked --test mock_site -- --nocapture
+      - name: Build Windows executables
+        run: cargo build --locked --release --bins
+      - name: Stage Windows package
+        shell: pwsh
+        run: |
+          $files = @(
+            'target/release/trade_data_app.exe',
+            'target/release/trade-agent.exe',
+            'ENRICHMENT.md',
+            'README-WINDOWS.md',
+            'CHANGELOG-3.2.1.md'
+          )
+          New-Item -ItemType Directory -Path 'windows-package'
+          foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing package file $file" }
+            Copy-Item -LiteralPath $file -Destination 'windows-package'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trade-data-windows-3.2.1
+          path: windows-package/
+          if-no-files-found: error

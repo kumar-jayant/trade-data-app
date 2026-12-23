@@ -3,6 +3,7 @@ use crate::{contacts,db::{Db,Person},enrich::{self,Row}};
 use eframe::egui::{self,Ui};
 use rusqlite::{params,OptionalExtension};
 use std::{collections::BTreeSet,time::{Duration,Instant}};
+use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
 
 #[derive(Default)]
 pub struct Desk {
@@ -11,12 +12,23 @@ pub struct Desk {
     rows:Option<Vec<Row>>, task:Option<jobs::Job<Vec<Row>>>, error:Option<String>,
     loaded:Option<Instant>, notice:String, pub editor:Option<Editor>,
     request:Option<(i64,String,String)>, checked:Option<Instant>,
+    ai_job:Option<jobs::Job<String>>,
+    ai_result:Option<String>,
+    ai_error:Option<String>,
+    ai_progress:Arc<Mutex<String>>,
+    ai_cancel:Arc<AtomicBool>,
+    diagnostics:bool,
+    queue_report:Option<serde_json::Value>,
+}
+impl Drop for Desk {
+    fn drop(&mut self){self.ai_cancel.store(true,Ordering::Relaxed);}
 }
 impl Desk {
     pub fn open(&mut self,id:i64){
         self.editor=Some(Editor{id,kind:"email".into(),..Default::default()});
     }
     fn selection(&self)->Vec<i64>{self.chosen.iter().copied().collect()}
+    pub(super) fn ai_running(&self)->bool{self.ai_job.is_some()}
 }
 #[derive(Default)]
 pub struct Editor {
@@ -26,17 +38,52 @@ impl App {
     pub fn show_enrichment(&mut self,ui:&mut Ui){
         let mut export=None;
         let s=&mut self.desk;
+        let was_running=s.ai_job.is_some();
+        jobs::poll(&mut s.ai_job,&mut s.ai_result,&mut s.ai_error);
+        if was_running && s.ai_job.is_none(){s.loaded=None;s.queue_report=None;}
         jobs::poll(&mut s.task,&mut s.rows,&mut s.error);
         ui.horizontal_wrapped(|ui|{
             ui.heading("Enrichment");
             for (op,label) in [(false,"Leads"),(true,"Opportunities")]{
                 if ui.add_enabled(s.task.is_none(),egui::Button::new(label).selected(s.opportunities==op)).clicked(){
                     s.opportunities=op;s.chosen.clear();s.rows=None;s.loaded=None;s.notice.clear();
+                    crate::logging::event("enrichment",if op{"opportunities_opened"}else{"leads_opened"},true,None,None);
                 }
             }
-            if ui.button("Refresh").clicked(){s.loaded=None;}
+            if ui.button("Refresh").clicked(){
+                s.loaded=None;
+                s.queue_report=None;
+                crate::logging::event("enrichment","refresh_requested",true,None,None);
+            }
+            if ui.button("Queue diagnostics").clicked(){s.diagnostics=!s.diagnostics;}
             if s.task.is_some(){ui.spinner();}
         });
+        if s.diagnostics {
+            ui.label(format!("Database {}",crate::settings::db_path().display()));
+            if s.queue_report.is_none(){s.queue_report=enrich::diagnostics(&self.db).ok();}
+            match &s.queue_report {
+                Some(stats)=>{
+                    for scope in ["lead","opportunity"] {
+                        if let Some(counts)=stats[scope].as_object() {
+                            let summary=counts.iter().map(|(state,n)|format!("{state} {n}")).collect::<Vec<_>>().join(" · ");
+                            let label=if scope=="lead"{"Leads"}else{"Opportunities"};
+                            ui.label(format!("{label} {}",if summary.is_empty(){"No jobs"}else{&summary}));
+                        }
+                    }
+                }
+                None=>{ui.label("QUEUE_READ: Refresh after checking database access.");}
+            }
+        }
+        if s.ai_job.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(700));
+            ui.horizontal(|ui|{
+                ui.spinner();
+                if let Ok(progress)=s.ai_progress.lock(){ui.label(progress.as_str());}
+                if ui.button("Pause batch").clicked(){s.ai_cancel.store(true,Ordering::Relaxed);}
+            });
+        }
+        if let Some(msg)=&s.ai_result {ui.label(msg);}
+        if let Some(msg)=&s.ai_error {ui.colored_label(egui::Color32::DARK_RED,msg);}
         let busy=s.rows.as_ref().is_some_and(|v|v.iter().any(|r|r.active && matches!(r.state.as_str(),"Running"|"Queued")));
         if busy {ui.ctx().request_repaint_after(Duration::from_secs(2));}
         if s.task.is_none() && s.loaded.is_none_or(|t|t.elapsed().as_secs()>=if busy{3}else{30}){
@@ -89,6 +136,23 @@ impl App {
         let leads=!s.opportunities;
         let mut action="";
         ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(!ids.is_empty() && self.settings.ai.enabled && s.ai_job.is_none(),egui::Button::new("Run AI"))
+                .on_disabled_hover_text("Enable AI Enrichment in Settings, then select companies.").clicked(){
+                let config=self.settings.ai.clone();
+                let queue=s.config;
+                let targets=ids.clone();
+                let progress=Arc::clone(&s.ai_progress);
+                let cancel=Arc::clone(&s.ai_cancel);
+                cancel.store(false,Ordering::Relaxed);
+                if let Ok(mut text)=progress.lock(){*text="Starting batch".into();}
+                s.ai_result=None;
+                s.ai_error=None;
+                s.ai_job=Some(jobs::spawn(&self.ctx,move |db|{
+                    crate::ai::run_batch(&config,db,&targets,leads,queue,||!cancel.load(Ordering::Relaxed),|message|{
+                        if let Ok(mut text)=progress.lock(){*text=message;}
+                    })
+                }));
+            }
             for cmd in ["Enrich selected","Pause","Resume","Stop","Retry","Add to CRM","Export"]{
                 if leads && cmd=="Add to CRM"{continue}
                 if ui.add_enabled(!ids.is_empty() || (cmd=="Export" && !visible.is_empty()),egui::Button::new(cmd)).clicked(){action=cmd;}
@@ -97,15 +161,25 @@ impl App {
         if !action.is_empty() {
             let result=match action{
                 "Enrich selected"|"Retry"=>{
-                    let targets=ids.iter().filter(|id|action!="Retry" || data.iter().any(|r|r.id==**id && r.state=="Failed")).copied().collect::<Vec<_>>();
-                    enrich::queue(&self.db,&targets,s.config).map(|n|format!("Queued {n}. Skipped recent, pending or complete buyers."))
+                    let targets=ids.iter().filter(|id|action!="Retry" || data.iter().any(|r|r.id==**id && matches!(r.state.as_str(),"Failed"|"Stopped"))).copied().collect::<Vec<_>>();
+                    enrich::queue_batch(&self.db,&targets,s.config,"",action=="Retry").map(|result|{
+                        let skips=result.skipped.iter().map(|(reason,n)|format!("{reason} {n}")).collect::<Vec<_>>().join(" · ");
+                        crate::logging::event("enrichment","queue_created",true,Some(result.queued),None);
+                        format!("Queued {}. {skips}",result.queued)
+                    })
                 }
                 "Export"=>{export=Some((leads,if ids.is_empty(){visible.iter().copied().collect()}else{ids.clone()}));Ok(String::new())}
                 "Add to CRM"=>self.db.add_selected(&ids).map(|_|{s.chosen.clear();self.crm.dirty=true;self.opps.dirty=true;"Added to CRM".into()}),
                 _=>enrich::control(&self.db,&ids,action).map(|_|format!("{action} applied to active jobs")),
             };
+            let event=match action {
+                "Pause"=>"pause_requested","Resume"=>"resume_requested","Stop"=>"stop_requested",
+                "Retry"=>"retry_requested","Export"=>"export_requested","Add to CRM"=>"promote_requested",_=>"queue_requested",
+            };
+            crate::logging::event("enrichment",event,result.is_ok(),Some(ids.len()),None);
             s.notice=result.unwrap_or_else(|e|e.to_string());
             s.loaded=None;
+            s.queue_report=None;
         }
         if !s.notice.is_empty(){ui.label(&s.notice);}
         ui.separator();
@@ -117,7 +191,10 @@ impl App {
                 for r in data.iter().filter(|r|visible.contains(&r.id)){
                     ui.push_id(r.id,|ui|{
                         let mut chosen=s.chosen.contains(&r.id);
-                        if ui.checkbox(&mut chosen,"").changed(){if chosen{s.chosen.insert(r.id);}else{s.chosen.remove(&r.id);}}
+                        if ui.checkbox(&mut chosen,"").changed(){
+                            if chosen{s.chosen.insert(r.id);}else{s.chosen.remove(&r.id);}
+                            crate::logging::event("enrichment","selection_changed",true,Some(s.chosen.len()),None);
+                        }
                     });
                     if ui.link(&r.name).on_hover_text(&r.product).clicked(){open=Some(r.id);}
                     ui.label(&r.country);ui.label(format!("{} {}",r.score,r.stage));ui.label(r.missing.join(", "));
@@ -203,7 +280,9 @@ impl Editor {
                 ui.label("Check the company and source before saving. Approval sends no message.");
             });
             if pending.iter().any(|v|v.confidence=="High") && ui.button("Approve all High confidence").clicked(){
-                enrich::review(db,id,None,true)?;return Ok(true)
+                let count=enrich::review(db,id,None,true)?;
+                crate::logging::event("enrichment","review_approved",true,Some(count),None);
+                return Ok(true)
             }
             for v in pending {
                 let existing=values.iter().filter(|x|x.status=="approved" && x.kind==v.kind).map(|x|x.value.as_str()).collect::<Vec<_>>().join("  •  ");
@@ -215,7 +294,11 @@ impl Editor {
                     if ui.button("Approve").clicked(){accept=Some(true);}
                     if ui.button("Reject").clicked(){accept=Some(false);}
                 });
-                if let Some(yes)=accept{enrich::review(db,id,Some(v.id),yes)?;return Ok(true)}
+                if let Some(yes)=accept{
+                    let count=enrich::review(db,id,Some(v.id),yes)?;
+                    crate::logging::event("enrichment",if yes{"review_approved"}else{"review_rejected"},true,Some(count),None);
+                    return Ok(true)
+                }
                 ui.separator();
             }
         }

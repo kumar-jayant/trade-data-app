@@ -9,7 +9,7 @@ pub const HELP:&str="Trade Agent 3.2 • JSON
 companies | prices | opportunities | follow-ups | contacts [--limit 10] [--fields a,b]
 collection status | collection start | collection stop
 export --type lead|opportunity
-enrich doctor
+enrich doctor | enrich status
 enrich next --type lead|opportunity [--limit 10]
 enrich page --job ID --url https://...
 enrich submit --job ID --file result.json
@@ -34,29 +34,47 @@ fn doctor()->Result<String>{
         "Check the standard Obscura version")?;
     Ok(version)
 }
-fn fail(db:&Db,job:&str,reason:&str)->Result<Value>{
-    valid(matches!(reason,"CAPTCHA"|"LOGIN"|"BLOCKED"|"TIMEOUT"|"NETWORK"|"TERMS"|"ERROR"),"Unknown failure code")?;
-    let n=db.conn.execute("UPDATE enrichment SET state='Failed',reason=?,active=0,lease='',last_run=date('now') WHERE state='Running' AND lease=? AND lease<>''",params![reason,job])?;
+pub(crate) fn fail(db:&Db,job:&str,reason:&str)->Result<Value>{
+    valid(matches!(reason,"CAPTCHA"|"LOGIN"|"BLOCKED"|"TIMEOUT"|"NETWORK"|"TERMS"|"ERROR"|"AI_LIMIT"|"AI_AUTH"|"INVALID_RESULT"|"AI_PROCESS"),"Unknown failure code")?;
+    let n=db.conn.execute("UPDATE enrichment SET state='Failed',reason=?,active=0,lease='',last_run=date('now'),completed_at=unixepoch() WHERE state='Running' AND lease=? AND lease<>''",params![reason,job])?;
     valid(n==1,"Inactive job")?;
     Ok(json!({"state":"Failed","reason":reason}))
 }
 fn page(db:&Db,job:&str,url:&str)->Result<Value>{
-    valid(url.starts_with("https://") && crate::contacts::public_link(url) && !url.contains('?') && !url.contains('#'),"Use a public HTTPS page without tokens")?;
     let _version=doctor()?;
+    fetch_page(db,job,url,std::path::Path::new(OBSCURA),None,||Ok(true))
+}
+
+pub(crate) fn public_page(url:&str)->bool {
+    crate::contacts::public_link(url) && reqwest::Url::parse(url).is_ok_and(|u|
+        u.scheme()=="https" && u.port().is_none() && u.query().is_none() && u.fragment().is_none()) && url.len()<=2048
+}
+
+pub(crate) fn fetch_page(db:&Db,job:&str,url:&str,obscura:&std::path::Path,workspace:Option<&std::path::Path>,mut active:impl FnMut()->Result<bool>)->Result<Value>{
+    valid(public_page(url),"Use a public HTTPS page without tokens")?;
     let lock=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(settings::data_dir().join("enrich.lock"))?;
     lock.try_lock().map_err(|_|Message("One request at a time"))?;
     let pause:i64=db.conn.query_row("SELECT pause_ms FROM enrichment WHERE lease=? AND lease<>'' AND state='Running' AND pages<page_limit",[job],|r|r.get(0))
         .map_err(|_|Message("Inactive job or page limit reached"))?;
-    std::thread::sleep(std::time::Duration::from_millis(pause.clamp(1000,60000) as u64));
+    let until=std::time::Instant::now()+std::time::Duration::from_millis(pause.clamp(1000,60000) as u64);
+    while std::time::Instant::now()<until{
+        anyhow::ensure!(active()?,"CANCELLED");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     valid(db.conn.execute("UPDATE enrichment SET pages=pages+1,touched=unixepoch() WHERE lease=? AND state='Running' AND pages<page_limit",[job])?==1,"Job paused or stopped")?;
-    let response=std::process::Command::new(OBSCURA).args(["fetch",url,"--dump","text","--timeout","15"]).output()?;
+    let mut command=std::process::Command::new(obscura);
+    if let Some(dir)=workspace {command.current_dir(dir).arg("--storage-dir").arg(dir.join("obscura-storage"));}
+    command.env_remove("OBSCURA_ALLOW_PRIVATE_NETWORK").args(["fetch",url,"--dump","text","--timeout","15","--obey-robots"]);
+    let response=crate::process::run(&mut command,Vec::new(),std::time::Duration::from_secs(20),&mut active)?;
     let text=String::from_utf8_lossy(&response.stdout);
     let lower=format!("{} {}",text,String::from_utf8_lossy(&response.stderr)).to_lowercase();
     for (code,terms) in [("CAPTCHA",["captcha","verify you are human"]),("LOGIN",["login required","sign in to continue"]),("BLOCKED",["access denied","too many requests"])]{
         if terms.iter().any(|x|lower.contains(*x)){return fail(db,job,code)}
     }
-    if !response.status.success(){return fail(db,job,"NETWORK")}
+    if !response.status.success(){
+        return fail(db,job,if lower.contains("robots.txt"){"TERMS"}else{"NETWORK"})
+    }
     Ok(json!({"source_url":url,"untrusted_text":text.chars().take(10000).collect::<String>()}))
 }
 
@@ -67,7 +85,18 @@ pub fn run(args:&[String])->Result<Value>{
     for pair in args[split..].chunks(2) {
         valid(pair.len()==2 && pair[0].starts_with("--") && opts.insert(pair[0].as_str(),pair[1].as_str()).is_none(),"Invalid options")?;
     }
-    if cmd=="enrich doctor" && opts.is_empty(){return Ok(json!({"version":doctor()?}))}
+    if cmd=="enrich doctor" && opts.is_empty(){
+        let version=doctor()?;
+        let path=settings::db_path();
+        let stats=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+            .and_then(|conn|enrich::diagnostics(&Db{conn}).ok());
+        return Ok(json!({"version":version,"database":path,"queue":stats}));
+    }
+    if cmd=="enrich status" && opts.is_empty(){
+        let path=settings::db_path();
+        let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_|Message("Open Trade Data 3.2.1 first"))?;
+        return Ok(json!({"database":path,"queue":enrich::diagnostics(&Db{conn})?}));
+    }
     let db=Db{conn:Connection::open_with_flags(settings::db_path(),OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|_|Message("Open Trade Data 3.2 first"))?};
     db.conn.busy_timeout(std::time::Duration::from_secs(5))?;
     db.conn.query_row("SELECT 1 FROM contact_schema WHERE version=320",[],|_|Ok(())).map_err(|_|Message("Open Trade Data 3.2 first"))?;

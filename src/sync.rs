@@ -31,7 +31,8 @@ fn prepare_backup(copy:&Connection)->Result<()>{
         DELETE FROM activities WHERE company_id NOT IN (SELECT id FROM keep_leads);
         DELETE FROM tasks WHERE company_id NOT IN (SELECT id FROM keep_leads);
         DELETE FROM companion WHERE company_id NOT IN (SELECT id FROM keep_leads);
-        DELETE FROM agent_requests; DELETE FROM enrichment; DROP TABLE keep_leads; VACUUM;")?;
+        DELETE FROM agent_requests; DELETE FROM enrichment; DELETE FROM detail_contact_candidate;
+        UPDATE detail_contact_scan SET last_record=0; DROP TABLE keep_leads; VACUUM;")?;
     Ok(())
 }
 fn restore_value(c:&Connection,co:i64,pid:i64,v:&Value)->Result<()>{

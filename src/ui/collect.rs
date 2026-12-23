@@ -86,10 +86,17 @@ impl App {
             while let Ok(ev) = run.rx.try_recv() {
                 match ev {
                     Event::Log(l) => {
-                        if l.starts_with("Verification complete") { run.prompt = None; self.collect.status = "Collecting".into(); }
+                        if l.starts_with("Verification complete") {
+                            run.prompt = None;
+                            self.collect.status = "Collecting".into();
+                            crate::logging::event("collection","manual_verification_completed",true,None,None);
+                        }
                         self.collect.logs.push(l);
                     },
                     Event::Progress { search_id, page, total, rows } => {
+                        if page!=run.page {
+                            crate::logging::event("collection","page_stored",true,usize::try_from(rows).ok(),None);
+                        }
                         run.search_id = search_id;
                         self.collect.status = format!("Page {page} of {total}");
                         run.page = page;
@@ -98,6 +105,7 @@ impl App {
                         run.prompt = None;
                     }
                     Event::NeedUser(m) => {
+                        crate::logging::event("collection","manual_action_required",false,None,Some(if m.contains("CAPTCHA"){"CAPTCHA"}else{"COLLECTION_PAUSED"}));
                         alert(self.settings.alert_volume);
                         self.collect.status = if m.contains("CAPTCHA") { "CAPTCHA" } else { "Paused" }.into();
                         self.collect.logs.push(format!("Paused: {m}"));
@@ -111,6 +119,9 @@ impl App {
             }
         }
         if let Some((ok, msg)) = finished {
+            let duration=self.collect.run.as_ref().map(|run|run.started.elapsed());
+            let rows=self.collect.run.as_ref().and_then(|run|usize::try_from(run.rows).ok());
+            crate::logging::timed_event("collection","search_finished",ok,rows,duration,(!ok).then_some("COLLECTION_INTERRUPTED"));
             self.collect.status = if ok { "Finished" } else if msg == "stopped" { "Stopped" } else { "Error" }.into();
             if !ok && msg != "stopped" { alert(self.settings.alert_volume); }
             self.collect.logs.push(msg.clone());
@@ -123,6 +134,7 @@ impl App {
     }
 
     pub(super) fn start_run(&mut self, resume: Option<(i64, u32)>, params: SearchParams) {
+        crate::logging::event("collection",if resume.is_some(){"search_resumed"}else{"search_started"},true,None,None);
         let (etx, erx) = std::sync::mpsc::channel();
         let (ctx_tx, crx) = std::sync::mpsc::channel();
         let repaint_ctx = self.ctx.clone();

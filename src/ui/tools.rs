@@ -55,9 +55,13 @@ impl App {
                     let words = self.settings.exclude_words.clone();
                     let s = self.settings.clone();
                     self.tools.job = Some(jobs::spawn(&self.ctx, move |db| {
+                        let start=std::time::Instant::now();
+                        crate::logging::event("cleanup","run_all_started",true,None,None);
+                        let result=(||{
                         for action in ["units","price_kg","incoterm"] {
                             let plan=db.plan_action(action)?;
-                            if !plan.is_empty() { db.apply_action(action,&plan)?; }
+                            let changed=if plan.is_empty(){0}else{db.apply_action(action,&plan)?};
+                            crate::logging::event("cleanup",action,true,Some(changed),None);
                         }
                         db.assign_products()?;
                         let merged = db.auto_merge_exact()?;
@@ -65,9 +69,15 @@ impl App {
                         let excl = db.apply_exclusions(&words)?;
                         let changed = db.reapply_sample_rules(&s)?;
                         let (contacts, fwd) = db.extract_contacts_and_forwarders()?;
+                        for (action,count) in [("merge",merged),("dups",dups),("hide",excl),("samples",changed),("contacts",contacts),("forwarders",fwd)] {
+                            crate::logging::event("cleanup",action,true,Some(count),None);
+                        }
                         Ok(format!(
                             "{merged} companies merged, {dups} duplicate shipments hidden, {excl} irrelevant rows hidden, {changed} sample tags changed, {contacts} contacts added, {fwd} forwarders tagged."
                         ))
+                        })();
+                        crate::logging::timed_event("cleanup","run_all_completed",result.is_ok(),None,Some(start.elapsed()),None);
+                        result
                     }));
                 }
                 if busy {
@@ -246,34 +256,52 @@ impl App {
         if apply {
             if let Some((n, c)) = self.tools.pending.take() {
                 self.tools.job = Some(jobs::spawn(&self.ctx, move |db| {
-                    let k = db.apply_action(&n, &c)?;
+                    let start=std::time::Instant::now();
+                    let result=db.apply_action(&n,&c);
+                    crate::logging::timed_event("cleanup","preview_applied",result.is_ok(),
+                        result.as_ref().ok().copied(),Some(start.elapsed()),None);
+                    let k=result?;
                     Ok(format!("{n}: {k} rows updated. Use Undo to reverse."))
                 }));
             }
         }
-        if cancel { self.tools.pending = None; }
+        if cancel {
+            self.tools.pending = None;
+            crate::logging::event("cleanup","preview_cancelled",true,None,None);
+        }
         if undo {
             self.tools.job = Some(jobs::spawn(&self.ctx, |db| {
-                Ok(match db.undo_last_action()? { Some(n) => format!("Undone: {n}."), None => "Nothing to undo.".into() })
+                let start=std::time::Instant::now();
+                let result=db.undo_last_action();
+                crate::logging::timed_event("cleanup","undo",result.is_ok(),None,Some(start.elapsed()),None);
+                Ok(match result? { Some(n) => format!("Undone: {n}."), None => "Nothing to undo.".into() })
             }));
         }
         if let Some((id, plan)) = clicked {
             self.tools.pending = None;
             self.tools.result = None;
             if plan {
-                self.tools.plan_job = Some(jobs::spawn(&self.ctx, move |db| Ok((id.to_string(), db.plan_action(id)?))));
+                self.tools.plan_job = Some(jobs::spawn(&self.ctx, move |db| {
+                    let start=std::time::Instant::now();
+                    let result=db.plan_action(id);
+                    crate::logging::timed_event("cleanup","preview_ready",result.is_ok(),result.as_ref().ok().map(Vec::len),Some(start.elapsed()),None);
+                    Ok((id.to_string(),result?))
+                }));
             } else {
                 let words = self.settings.exclude_words.clone();
                 let s = self.settings.clone();
                 self.tools.job = Some(jobs::spawn(&self.ctx, move |db| {
-                    Ok(match id {
+                    let start=std::time::Instant::now();
+                    let result=(||Ok(match id {
                         "merge" => format!("{} companies merged.", db.auto_merge_exact()?),
                         "unknown" => format!("{} unknown-name groups marked.", db.mark_unknown_companies()?),
                         "hide" => format!("{} irrelevant rows hidden.", db.apply_exclusions(&words)?),
                         "dups" => format!("{} duplicate shipments hidden.", db.mark_duplicates()?),
                         "samples" => format!("{} sample tags changed.", db.reapply_sample_rules(&s)?),
                         _ => { let (c, f) = db.extract_contacts_and_forwarders()?; format!("{c} contacts added, {f} forwarders tagged.") }
-                    })
+                    }))();
+                    crate::logging::timed_event("cleanup",id,result.is_ok(),None,Some(start.elapsed()),None);
+                    result
                 }));
             }
         }

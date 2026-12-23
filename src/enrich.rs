@@ -2,7 +2,7 @@
 //! Only the desktop can queue work and promote a proposal to approved data.
 use crate::{contacts::{self,Value},db::Db};
 use anyhow::{ensure,Result};
-use rusqlite::{params,Connection};
+use rusqlite::{params,Connection,OptionalExtension};
 use serde::{Serialize,Deserialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -60,45 +60,103 @@ impl Default for Config {
     fn default()->Self{Self{batch:10,pages:5,pause:3000,days:90,force:false}}
 }
 pub fn queue(db:&Db,ids:&[i64],cfg:Config)->Result<usize>{
-    let tx=db.conn.unchecked_transaction()?;
-    let mut n=0;
+    Ok(queue_batch(db,ids,cfg,"",false)?.queued)
+}
+
+#[derive(Default,Debug,Serialize)]
+pub struct QueueResult {
+    pub queued: usize,
+    pub skipped: std::collections::BTreeMap<&'static str,usize>,
+}
+
+pub fn queue_batch(db:&Db,ids:&[i64],cfg:Config,batch:&str,retry:bool)->Result<QueueResult>{
+    let tx=rusqlite::Transaction::new_unchecked(&db.conn,rusqlite::TransactionBehavior::Immediate)?;
+    let mut result=QueueResult::default();
     for &id in ids {
-        if n>=cfg.batch {break}
-        if missing(&tx,id)?.is_empty(){continue}
-        n+=tx.execute("INSERT INTO enrichment(company,state,page_limit,pause_ms) VALUES(?1,'Queued',?2,?3)
-            ON CONFLICT(company) DO UPDATE SET state='Queued',active=1,reason='',pages=0,page_limit=?2,pause_ms=?3,lease=''
-            WHERE state NOT IN ('Running','Queued','Review','Needs check') AND (?4 OR state='Failed' OR last_run='' OR julianday('now')-julianday(last_run)>=?5)",
-            params![id,cfg.pages,cfg.pause,cfg.force,cfg.days])?;
+        let eligible=tx.query_row("SELECT 1 FROM companies WHERE id=? AND merged_into IS NULL",[id],|_|Ok(())).optional()?.is_some();
+        let previous=tx.query_row("SELECT state, coalesce(julianday('now')-julianday(last_run)<?2,0) FROM enrichment WHERE company=?1",
+            params![id,cfg.days],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
+        let reason=match previous.as_ref().map(|(state,_)|state.as_str()) {
+            _ if !eligible => Some("Company unavailable"),
+            Some("Review"|"Needs check") => Some("Awaiting review"),
+            Some("Running") => Some("Already running"),
+            Some("Queued") if !batch.is_empty() && eligible => {
+                if result.queued>=cfg.batch {Some("Batch limit reached")}
+                else {
+                    let moved=tx.execute("UPDATE enrichment SET batch_id=? WHERE company=? AND batch_id='' AND active=1",params![batch,id])?;
+                    if moved==1 {result.queued+=1;continue}
+                    Some("Already queued")
+                }
+            }
+            Some("Queued") => Some("Already queued"),
+            Some("Paused") => Some("Paused"),
+            Some("Stopped") if !retry => Some("Stopped. Select Retry"),
+            Some("Failed"|"Stopped") => None,
+            Some(_) if previous.as_ref().is_some_and(|(_,recent)|*recent) && !cfg.force => Some("Enriched recently"),
+            _ => None,
+        };
+        let reason=if reason.is_some(){reason}
+            else if missing(&tx,id)?.is_empty(){Some("Contact fields complete")}
+            else if result.queued>=cfg.batch{Some("Batch limit reached")}
+            else{None};
+        if let Some(reason)=reason {
+            *result.skipped.entry(reason).or_default()+=1;
+            continue;
+        }
+        tx.execute("INSERT INTO enrichment(company,state,page_limit,pause_ms,batch_id) VALUES(?1,'Queued',?2,?3,?4)
+            ON CONFLICT(company) DO UPDATE SET state='Queued',active=1,reason='',pages=0,page_limit=?2,pause_ms=?3,lease='',batch_id=?4,completed_at=NULL",
+            params![id,cfg.pages,cfg.pause,batch])?;
+        result.queued+=1;
     }
     tx.commit()?;
-    Ok(n)
+    Ok(result)
+}
+
+pub fn diagnostics(db:&Db)->Result<serde_json::Value>{
+    let schema:Option<i64>=db.conn.query_row("SELECT max(version) FROM desktop_schema",[],|r|r.get(0))?;
+    let mut stmt=db.conn.prepare("SELECT CASE WHEN coalesce(c.lead_status,'')<>'' THEN 'lead' ELSE 'opportunity' END,
+        CASE WHEN c.merged_into IS NOT NULL THEN 'Merged company'
+             WHEN j.state='Running' AND touched<=unixepoch()-1800 THEN 'Expired'
+             ELSE j.state END, count(*) FROM enrichment j JOIN companies c ON c.id=j.company GROUP BY 1,2")?;
+    let mut lead=std::collections::BTreeMap::new();
+    let mut opp=std::collections::BTreeMap::new();
+    for row in stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))? {
+        let (scope,state,n)=row?;
+        if scope=="lead" {lead.insert(state,n);} else {opp.insert(state,n);}
+    }
+    Ok(json!({"desktop_schema":schema,"lead":lead,"opportunity":opp}))
 }
 pub fn control(db:&Db,ids:&[i64],cmd:&str)->Result<()> {
-    let sql=match cmd {
-        "Pause"=>"active=0,state='Queued',lease='',reason='Paused'",
-        "Resume"=>"active=1,state='Queued',lease='',reason=''",
-        "Stop"=>"active=0,state='Failed',lease='',reason='Stopped'",
+    let (set,states)=match cmd {
+        "Pause"=>("active=0,state='Paused',lease='',reason='Paused'","'Queued','Running'"),
+        "Resume"=>("active=1,state='Queued',lease='',reason='',batch_id=''","'Paused','Running'"),
+        "Stop"=>("active=0,state='Stopped',lease='',reason='Stopped',completed_at=unixepoch()","'Queued','Running','Paused'"),
         _=>anyhow::bail!("Invalid action")
     };
     let tx=db.conn.unchecked_transaction()?;
     for id in ids {
-        tx.execute(&format!("UPDATE enrichment SET {sql} WHERE company=? AND state IN ('Queued','Running')"),[id])?;
+        tx.execute(&format!("UPDATE enrichment SET {set} WHERE company=? AND state IN ({states})"),[id])?;
     }
     tx.commit()?;
     Ok(())
 }
 
 pub fn next(db:&Db,lead:bool,limit:usize)->Result<Vec<serde_json::Value>> {
+    next_in_batch(db,lead,limit,"")
+}
+
+pub fn next_in_batch(db:&Db,lead:bool,limit:usize,batch:&str)->Result<Vec<serde_json::Value>> {
     let tx=rusqlite::Transaction::new_unchecked(&db.conn,rusqlite::TransactionBehavior::Immediate)?;
     let ids=tx.prepare("SELECT j.company FROM enrichment j JOIN companies c ON c.id=j.company
         WHERE c.merged_into IS NULL AND (coalesce(c.lead_status,'')<>'')=? AND active=1
-        AND (state='Queued' OR (state='Running' AND touched<unixepoch()-1800)) ORDER BY j.id LIMIT ?")?
-        .query_map(params![lead,limit as i64],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        AND j.batch_id=? AND (state='Queued' OR (state='Running' AND touched<=unixepoch()-1800)) ORDER BY j.id")?
+        .query_map(params![lead,batch],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out=vec![];
     for id in ids {
+        if out.len()>=limit {break}
         let row=profile(&tx,id)?;
         if row.missing.is_empty(){
-            tx.execute("UPDATE enrichment SET state='Completed',last_run=date('now'),lease='' WHERE company=?",[id])?;
+            tx.execute("UPDATE enrichment SET state='Completed',last_run=date('now'),lease='',active=0,completed_at=unixepoch() WHERE company=?",[id])?;
             continue;
         }
         let (job,pages,pause):(String,i64,i64)=tx.query_row("UPDATE enrichment SET state='Running',lease=lower(hex(randomblob(16))),touched=unixepoch(),attempt=attempt+1
@@ -166,7 +224,7 @@ pub fn submit(db:&Db,lease:&str,b:Submission)->Result<String>{
     }
     let state=if b.values.is_empty(){"Not found"}else if added==0{"Partial"}else if unclear{"Needs check"}else{"Review"};
     let reason=if added>0 {format!("Reported {} / {} • {} {}",b.name,b.country,b.match_by,b.evidence)}else{String::new()};
-    tx.execute("UPDATE enrichment SET state=?,reason=?,last_run=date('now'),lease='',active=0 WHERE id=?",params![state,reason,job])?;
+    tx.execute("UPDATE enrichment SET state=?,reason=?,last_run=date('now'),lease='',active=0,completed_at=unixepoch() WHERE id=?",params![state,reason,job])?;
     tx.commit()?;
     Ok(state.into())
 }
@@ -210,6 +268,23 @@ pub fn review(db:&Db,id:i64,selected:Option<i64>,approve:bool)->Result<usize>{
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn queue_diagnostics_distinguish_stopped_and_scopes_without_claiming() {
+        let db=buyer();
+        assert_eq!(queue(&db,&[1],Config::default()).unwrap(),1);
+        control(&db,&[1],"Stop").unwrap();
+        let diagnostics=diagnostics(&db).unwrap();
+        assert_eq!(diagnostics["opportunity"]["Stopped"],1);
+        assert!(next(&db,false,10).unwrap().is_empty());
+        assert!(next(&db,true,10).unwrap().is_empty());
+        let stopped=queue_batch(&db,&[1],Config::default(),"",false).unwrap();
+        assert_eq!(stopped.skipped["Stopped. Select Retry"],1);
+        let queued=queue_batch(&db,&[1],Config::default(),"batch",true).unwrap();
+        assert_eq!(queued.queued,1);
+        assert!(next(&db,false,10).unwrap().is_empty());
+        assert_eq!(next_in_batch(&db,false,10,"batch").unwrap().len(),1);
+    }
     fn buyer()->Db{
         let d=Db::open_memory().unwrap();
         d.conn.execute_batch("INSERT INTO companies(id,name,norm) VALUES(1,'Buyer','BUYER');

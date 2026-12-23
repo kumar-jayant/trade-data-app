@@ -15,18 +15,23 @@ pub struct Items {
     pub settings: bool,
     pub system: bool,
     pub hide_contacts: bool,
+    pub anonymized: bool,
+    pub private: bool,
 }
 
 fn is_contact_key(k: &str) -> bool {
     let k = k.to_lowercase();
-    ["mail", "phone", "tel", "contact", "fax", "website", "linkedin", "address"].iter().any(|w| k.contains(w))
+    ["mail", "phone", "tel", "contact", "fax", "website", "linkedin", "address", "detail", "note", "description"].iter().any(|w| k.contains(w))
 }
 
 /// Copy of the database with contact data removed (for sharing).
 fn redacted_copy(db: &Db, to: &Path) -> Result<()> {
     db.backup_to(to)?;
     let c = rusqlite::Connection::open(to)?;
-    c.execute_batch("DELETE FROM agent_requests; DELETE FROM enrichment; DELETE FROM specs; DELETE FROM companion; DELETE FROM pairing; DELETE FROM td_local; DELETE FROM tasks; DELETE FROM activities; DELETE FROM contacts; DELETE FROM people; DELETE FROM email_templates; UPDATE companies SET notes='';")?;
+    c.execute_batch("DELETE FROM agent_requests; DELETE FROM enrichment; DELETE FROM specs; DELETE FROM companion; DELETE FROM pairing;
+        DELETE FROM detail_contact_candidate; UPDATE detail_contact_scan SET last_record=0;
+        DELETE FROM td_local; DELETE FROM tasks; DELETE FROM activities; DELETE FROM contacts; DELETE FROM people;
+        DELETE FROM email_templates; UPDATE companies SET notes=''; UPDATE records SET detail=''; UPDATE searches SET params_json='{}';")?;
     let rows: Vec<(i64, String)> = {
         let mut st = c.prepare("SELECT id, raw_json FROM records")?;
         let v = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;
@@ -63,34 +68,57 @@ pub fn export(db: &Db, out: &Path, it: &Items, s: &Settings) -> Result<String> {
         z.write_all(data)?;
         Ok(())
     };
-    if it.database {
-        let tmp = std::env::temp_dir().join(format!("tda_report_{}.sqlite", std::process::id()));
-        if it.hide_contacts { redacted_copy(db, &tmp)?; } else { db.backup_to(&tmp)?; }
-        put(&mut z, "database.sqlite", &std::fs::read(&tmp)?)?;
-        let _ = std::fs::remove_file(&tmp);
-        included.push(if it.hide_contacts { "database.sqlite (contacts removed)" } else { "database.sqlite (complete)" });
+    if it.database && !it.anonymized {
+        let tmp = std::env::temp_dir().join(format!("tda_report_{:032x}.sqlite", rand::random::<u128>()));
+        struct Temporary(std::path::PathBuf);
+        impl Drop for Temporary {fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+        let tmp=Temporary(tmp);
+        let redact=it.hide_contacts||!it.private;
+        if redact { redacted_copy(db, &tmp.0)?; } else { db.backup_to(&tmp.0)?; }
+        put(&mut z, "database.sqlite", &std::fs::read(&tmp.0)?)?;
+        included.push(if redact { "database.sqlite (contact fields removed)" } else { "database.sqlite (complete)" });
     }
     if it.summary {
         put(&mut z, "summary.json", serde_json::to_string_pretty(&db.report_summary()?)?.as_bytes())?;
         included.push("summary.json");
     }
     if it.logs {
-        for n in ["app.log", "app.log.1"] {
-            if let Ok(b) = std::fs::read(data_dir().join(n)) { put(&mut z, &format!("logs/{n}"), &b)?; }
+        if it.private && !it.anonymized {
+            for n in ["app.log", "app.log.1"] {
+                if let Ok(b) = std::fs::read(data_dir().join(n)) { put(&mut z, &format!("logs/{n}"), &b)?; }
+            }
         }
+        let mut events=crate::logging::activity();
+        if it.anonymized {
+            for event in &mut events {
+                event.time.truncate(10);
+                event.id.clear();
+                event.session.clear();
+            }
+        }
+        put(&mut z,"logs/activity.json",&serde_json::to_vec_pretty(&events)?)?;
+        put(&mut z,"logs/enrichment-queue.json",&serde_json::to_vec_pretty(&crate::enrich::diagnostics(db)?)?)?;
         included.push("logs/");
     }
-    if it.searches {
-        put(&mut z, "searches.json", serde_json::to_string_pretty(&db.report_searches()?)?.as_bytes())?;
+    if it.searches && !it.anonymized {
+        let mut searches=db.report_searches()?;
+        if !it.private {
+            if let Some(rows)=searches.as_array_mut(){
+                for row in rows {if let Some(fields)=row.as_object_mut(){fields.remove("params");}}
+            }
+        }
+        put(&mut z, "searches.json", serde_json::to_string_pretty(&searches)?.as_bytes())?;
         included.push("searches.json");
     }
     if it.usage {
         put(&mut z, "usage.json", serde_json::to_string_pretty(&db.report_usage()?)?.as_bytes())?;
         included.push("usage.json");
     }
-    if it.settings {
+    if it.settings && !it.anonymized {
         let mut v = serde_json::to_value(s)?;
-        if let Some(m) = v.as_object_mut() { m.remove("chromium_path"); }
+        if let Some(m) = v.as_object_mut() {
+            for key in ["chromium_path","ai","base_url","exclude_words","keywords"] {m.remove(key);}
+        }
         put(&mut z, "settings.json", serde_json::to_string_pretty(&v)?.as_bytes())?;
         included.push("settings.json");
     }
@@ -103,5 +131,6 @@ pub fn export(db: &Db, out: &Path, it: &Items, s: &Settings) -> Result<String> {
     put(&mut z, "README.txt", format!("Trade Data report. Included: {}\n", included.join(", ")).as_bytes())?;
     z.finish()?;
     crate::logging::info(&format!("report exported: {}", included.join(", ")));
+    crate::logging::event("report","export_completed",true,Some(included.len()),None);
     Ok(format!("Saved {} item(s) to {}", included.len(), out.display()))
 }
