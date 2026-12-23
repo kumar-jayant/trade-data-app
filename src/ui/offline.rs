@@ -167,6 +167,7 @@ impl App {
                     ("Exporter", &mut f.exporter, 130.0),
                     ("Importer", &mut f.importer, 130.0),
                     ("Product", &mut f.product, 130.0),
+                    ("Specification", &mut f.specification, 150.0),
                     ("HS code", &mut f.hs, 70.0),
                     ("Country (either)", &mut f.country, 100.0),
                     ("Exp. country", &mut f.exporter_country, 100.0),
@@ -363,6 +364,7 @@ fn detail_panel(ui: &mut egui::Ui, d: &mut Detail) -> Option<DetailAction> {
         };
         row("Exporter", r.exporter.clone());
         row("Importer", r.importer.clone());
+        row("Specification hints", crate::detail::parse(&r.detail).join(" • "));
         row("Detail", r.detail.clone());
         row("HS code", r.hs_code.clone());
         row("Qty", format!("{}", r.qty));

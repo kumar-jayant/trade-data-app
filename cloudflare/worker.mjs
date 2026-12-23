@@ -10,10 +10,33 @@ function matches(header, secret) {
   const a = encode(header), b = encode("Bearer " + secret);
   return a.length === b.length && crypto.subtle.timingSafeEqual(a,b);
 }
+function values(list,person=false){
+  check(Array.isArray(list));
+  const seen=new Set();
+  for(const v of list) {
+    check(v && [v.kind,v.value,v.source,v.date,v.confidence,v.url].every(x=>typeof x==="string"));
+    check(v.status==="approved" && ["manual","trade","web"].includes(v.source) && /^\d{4}-\d{2}-\d{2}$/.test(v.date));
+    check(v.value.trim() && v.value.length<=1024 && !/[\x00-\x1F]/.test(v.value));
+    check(["email","phone"].includes(v.kind) || (!person && ["website","address","other","person"].includes(v.kind)));
+    if(v.source==="web") check(/^https?:\/\/[^/]+\./i.test(v.url) && ["High","Medium","Low"].includes(v.confidence));
+    if(v.kind==="email") check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.value));
+    if(v.kind==="phone") check(/^\+?[\d .()-]+$/.test(v.value) && /^\d{7,15}$/.test(v.value.replace(/\D/g,"")));
+    const key=v.kind+" "+(v.kind==="phone"?v.value.replace(/\D/g,"").replace(/^00/,""):v.value.trim().toLowerCase());
+    check(!seen.has(key)); seen.add(key);
+  }
+  if(person) check(list.filter(v=>v.kind==="email").length<=4 && list.filter(v=>v.kind==="phone").length<=3);
+}
 function validateLead(b) {
   const text = x => typeof x === "string";
   check(b && [b.name,b.status,b.notes,b.summary].every(text) && b.name.trim() && b.status.trim());
   check(Array.isArray(b.people) && b.people.every(p=>[p.name,p.phone,p.role,p.email].every(text)));
+  check(b.schema===2);
+  values(b.general);
+  for(const p of b.people){
+    values(p.values,true);
+    check(p.name.trim());
+    for(const key of ["phone","email"]) check(p[key]===(p.values.find(v=>v.kind===key)?.value??""));
+  }
   check(Array.isArray(b.activities) && b.activities.every(a=>[a.kind,a.at,a.text].every(text)));
   check(Array.isArray(b.tasks) && b.tasks.every(t=>text(t.note) && /^\d{4}-\d{2}-\d{2}$/.test(t.due) && typeof t.done==="boolean"));
 }
@@ -22,9 +45,10 @@ export async function route(req, env, ctx, desktop) {
   const db=env.DB, q=(sql,...args)=>args.length?db.prepare(sql).bind(...args):db.prepare(sql);
   if (!get && req.method!=="POST") return json(null,405);
   const m=await q("SELECT * FROM td_meta WHERE id=1").first();
-  if(path==="/v1/session" && get) return json({owner:m.workspace,role:desktop?"windows":"android",version:1});
+  if(path==="/v1/session" && get) return json({owner:m.workspace,role:desktop?"windows":"android",version:1,contacts:2});
   if(req.headers.get("X-Workspace")!==m.workspace) return json(null,403);
   if (path==="/v1/status" && get) return json(m.state?[{state:m.state,changed:m.changed}]:[]);
+  if ((path==="/v1/leads" || path.startsWith("/v1/backup/") && !get) && req.headers.get("X-Trade-Schema")!=="2") return json(null,426);
   if (path==="/v1/leads" && get) {
     const offset=Number(url.searchParams.get("offset")||0);
     check(positive(offset));

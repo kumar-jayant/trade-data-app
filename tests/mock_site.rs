@@ -22,7 +22,7 @@ const PAGE: &str = r#"<html><body>
  </div>
  <button type="button" class="search-btn" id="go">Search</button>
 </form>
-<div id="out"></div>
+<div class="captcha-info" style="height:90px;width:120px">Help</div><div id="out"></div>
 <script>
 var H=['Date','HS Code','Exporter','Importer','Detailed','Qty.','Gross Weight','Amount($)','Hidden Col'];
 var page=1,total=3;
@@ -34,7 +34,7 @@ function render(){
  '<div class="layui-laypage"><span class="layui-laypage-curr"><em></em><em>'+page+'</em></span><a class="layui-laypage-next'+(page>=total?' layui-disabled':'')+'" href="javascript:;">NEXT</a><input class="layui-laypage-skip-input" type="number" max="'+total+'" value="'+page+'"><button class="layui-laypage-skip-button" type="button">GO</button></div></div>';
  document.querySelector('.layui-laypage-next').onclick=function(){if(page===1 && !window.challenged){
    window.challenged=true;
-   var el=document.createElement('div');el.id='captcha';el.style='width:120px;height:120px';document.body.appendChild(el);
+   var el=document.createElement('div');el.id='captcha';el.setAttribute('role','dialog');el.style='width:120px;height:120px';document.body.appendChild(el);
    setTimeout(function(){el.remove()},1800);return;
  } if(page<total){setTimeout(function(){page++;render();},300);}};
  document.querySelector('.layui-laypage-skip-button').onclick=function(){var v=parseInt(document.querySelector('.layui-laypage-skip-input').value);setTimeout(function(){page=v;render();},300);};

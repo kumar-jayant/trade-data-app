@@ -20,7 +20,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: trade-data-windows
-          path: target/release/trade_data_app.exe
+          path: |
+            target/release/trade_data_app.exe
+            target/release/trade-agent.exe
       - name: Exercise collection in Chrome against the local mock
         timeout-minutes: 6
         run: |

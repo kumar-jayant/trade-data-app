@@ -19,14 +19,14 @@ pub struct Items {
 
 fn is_contact_key(k: &str) -> bool {
     let k = k.to_lowercase();
-    ["mail", "phone", "tel", "contact", "fax", "website", "linkedin"].iter().any(|w| k.contains(w))
+    ["mail", "phone", "tel", "contact", "fax", "website", "linkedin", "address"].iter().any(|w| k.contains(w))
 }
 
 /// Copy of the database with contact data removed (for sharing).
 fn redacted_copy(db: &Db, to: &Path) -> Result<()> {
     db.backup_to(to)?;
     let c = rusqlite::Connection::open(to)?;
-    c.execute_batch("DELETE FROM companion; DELETE FROM pairing; DELETE FROM td_local; DELETE FROM tasks; DELETE FROM activities; DELETE FROM contacts; DELETE FROM people; DELETE FROM email_templates; UPDATE companies SET notes='';")?;
+    c.execute_batch("DELETE FROM agent_requests; DELETE FROM enrichment; DELETE FROM specs; DELETE FROM companion; DELETE FROM pairing; DELETE FROM td_local; DELETE FROM tasks; DELETE FROM activities; DELETE FROM contacts; DELETE FROM people; DELETE FROM email_templates; UPDATE companies SET notes='';")?;
     let rows: Vec<(i64, String)> = {
         let mut st = c.prepare("SELECT id, raw_json FROM records")?;
         let v = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;
@@ -58,7 +58,7 @@ pub fn export(db: &Db, out: &Path, it: &Items, s: &Settings) -> Result<String> {
     let mut z = zip::ZipWriter::new(f);
     let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut included: Vec<&str> = vec![];
-    let mut put = |z: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]| -> Result<()> {
+    let put = |z: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]| -> Result<()> {
         z.start_file(name, o)?;
         z.write_all(data)?;
         Ok(())

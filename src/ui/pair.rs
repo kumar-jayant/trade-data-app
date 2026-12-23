@@ -82,7 +82,7 @@ impl App {
                     ui.label("Worker URL");ui.text_edit_singleline(&mut p.session.project);ui.end_row();
                     ui.label("Windows pairing key");ui.add(egui::TextEdit::singleline(&mut p.session.password).password(true));ui.end_row();
                 });
-                ui.checkbox(&mut p.consent,"Upload the complete database including trade and customer records, CRM activity and collection status to my Cloudflare account.");
+                ui.checkbox(&mut p.consent,"Upload trade records including original source fields, approved lead contacts, CRM activity and collection status to my Cloudflare account. Opportunity contacts and review jobs stay local.");
                 if ui.add_enabled(p.consent && !p.session.password.is_empty(),egui::Button::new("Connect and enable sync")).clicked() {
                     p.active=true;
                     p.next=None;

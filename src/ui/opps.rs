@@ -27,7 +27,10 @@ impl App {
             self.opps.products = self.db.list_products().unwrap_or_default();
             let pid = self.opps.product;
             self.opps.markets = if pid>0 {self.db.country_prices(pid).unwrap_or_default()} else {vec![]};
-            self.opps.job = Some(jobs::spawn(&self.ctx, move |db| Ok((db.opportunities(200, pid)?, db.price_panel("", "", pid)?))));
+            self.opps.job = Some(jobs::spawn(&self.ctx, move |db| {
+                let leads=db.crm_data(None)?.leads.into_iter().map(|l|l.id).collect::<std::collections::HashSet<_>>();
+                Ok((db.opportunities(usize::MAX,pid)?.into_iter().filter(|o|!leads.contains(&o.id)).take(200).collect(),db.price_panel("","",pid)?))
+            }));
         }
         heading(ui, "Opportunities");
         muted(ui, "Importers ranked for prospecting. The score (0-100) is a sorting aid, not a chance of winning the buyer.");
@@ -51,9 +54,13 @@ impl App {
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.opps.chosen.is_empty(),egui::Button::new(format!("Add {} selected to CRM",self.opps.chosen.len()))).clicked() {
                 match self.db.add_selected(&self.opps.chosen.iter().copied().collect::<Vec<_>>()) {
-                    Ok(()) => { self.opps.chosen.clear(); self.crm.dirty=true; self.toast("Selected buyers added"); },
+                    Ok(()) => { self.opps.chosen.clear(); self.opps.dirty=true; self.crm.dirty=true; self.toast("Selected buyers added"); },
                     Err(e) => self.opps.err=Some(e.to_string())
                 }
+            }
+            if ui.button("Export Opportunities").on_hover_text("Selected buyers or all opportunities if none selected").clicked(){
+                let ids=self.opps.chosen.iter().copied().collect::<Vec<_>>();
+                self.export_directory(false,&ids);
             }
             if ui.button("Clear selection").clicked() { self.opps.chosen.clear(); }
         });
@@ -105,5 +112,17 @@ impl App {
         }
         if let Some(id) = open { self.open_company(id); }
         if let Some(id) = add { self.crm_do(super::crm::Act::Add(id)); }
+    }
+}
+
+impl App {
+    pub(super) fn export_directory(&mut self,leads:bool,ids:&[i64]){
+        let name=if leads{"Leads"}else{"Opportunities"};
+        let Some(path)=rfd::FileDialog::new().add_filter("Excel",&["xlsx"]).add_filter("CSV",&["csv"])
+            .set_file_name(format!("{name}.xlsx")).save_file() else{return};
+        match crate::export::directory(&self.db,leads,ids,&path){
+            Ok(n)=>self.toast(&format!("Exported {n} rows")),
+            Err(e)=>self.toast(&e.to_string()),
+        }
     }
 }

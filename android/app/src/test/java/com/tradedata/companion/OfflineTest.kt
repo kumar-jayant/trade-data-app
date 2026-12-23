@@ -16,6 +16,19 @@ class OfflineTest {
         assertEquals("Phone",local.body().getString("name"))
         assertEquals("Windows",local.getJSONObject("conflict").body().getString("name"))
     }
+    @Test fun migratePrimaryAndPreserveMultipleContacts(){
+        val old=JSONObject("""{"people":[{"name":"A","email":"owner@buyer.example","phone":"+12025550100"}]}""")
+        val fresh=old.contactSchema()
+        val person=fresh.getJSONArray("people").getJSONObject(0)
+        val values=person.getJSONArray("values")
+        values.put(manualContact("email","sales@buyer.example").put("source","web").put("confidence","High").put("url","https://buyer.example/contact"))
+        fresh.getJSONArray("general").put(manualContact("website","https://buyer.example"))
+        assertTrue(fresh.prepareContacts())
+        assertEquals("owner@buyer.example",person.getString("email"))
+        assertEquals(3,fresh.contactSchema().getJSONArray("people").getJSONObject(0).getJSONArray("values").length())
+        values.put(manualContact("phone","+1 202 555 0100"))
+        assertFalse(fresh.prepareContacts())
+    }
     @Test fun cleanRecordAndFollowUps() {
         val rows=JSONObject().put("a",lead(1,"Before"))
         mergeRemote(rows,lead(2,"Windows"))

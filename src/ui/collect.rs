@@ -122,7 +122,7 @@ impl App {
         }
     }
 
-    fn start_run(&mut self, resume: Option<(i64, u32)>, params: SearchParams) {
+    pub(super) fn start_run(&mut self, resume: Option<(i64, u32)>, params: SearchParams) {
         let (etx, erx) = std::sync::mpsc::channel();
         let (ctx_tx, crx) = std::sync::mpsc::channel();
         let repaint_ctx = self.ctx.clone();

@@ -12,9 +12,9 @@ try {
   const schema=readFileSync("schema.sql","utf8").replace(/^--.*$/gm,"").split(";").map(x=>x.trim()).filter(Boolean);
   await db.batch(schema.map(x=>db.prepare(x)));
   let workspace="";
-  async function call(path,key=windows,body,expected=200) {
+  async function call(path,key=windows,body,expected=200,version="2") {
     const r=await mf.dispatchFetch("https://example.org/v1/"+path,{method:body===undefined?"GET":"POST",
-      headers:{Authorization:"Bearer "+key,"X-Workspace":workspace,"X-Source":source},
+      headers:{"X-Trade-Schema":version,Authorization:"Bearer "+key,"X-Workspace":workspace,"X-Source":source},
       body:body instanceof Uint8Array?body:JSON.stringify(body)});
     assert.equal(r.status,expected,path);
     if(path.startsWith("backup/part") && !body && expected===200) return new Uint8Array(await r.arrayBuffer());
@@ -28,12 +28,19 @@ try {
   await call("status",windows,{state:"CAPTCHA"});
   assert.equal((await call("status",android))[0].state,"CAPTCHA");
   const k="a".repeat(32);
-  const payload={name:"Demo",status:"New prospect",notes:"",people:[],tasks:[],activities:[],summary:"1 shipment"};
+  const payload={schema:2,general:[],name:"Demo",status:"New prospect",notes:"",people:[],tasks:[],activities:[],summary:"1 shipment"};
+  await call("leads",windows,{k,base:0,payload},426,"1");
   assert.equal(await call("leads",windows,{k,base:0,payload}),1);
-  payload.people.push({name:"Demo",role:"",phone:"123",email:""});
+  payload.people.push({name:"Demo",role:"",phone:"+12025550101",email:"",values:[{kind:"phone",value:"+12025550101",source:"manual",date:"2026-01-01",confidence:"",url:"",status:"approved"}]});
   assert.equal(await call("leads",android,{k,base:1,payload}),2);
   assert.equal(await call("leads",windows,{k,base:1,payload}),0);
-  assert.equal((await call("leads?offset=0"))[0].body.people[0].phone,"123");
+  assert.equal((await call("leads?offset=0"))[0].body.people[0].phone,"+12025550101");
+  const web={kind:"email",value:"info@buyer.example",source:"web",url:"https://buyer.example/contact",status:"approved",confidence:"High",date:"2026-01-01"};
+  await call("leads",windows,{k,base:2,payload:{...payload,general:[{...web,status:"pending"}]}},400);
+  await call("leads",android,{k,base:2,payload:{...payload,general:[web,web]}},400);
+  await call("leads",windows,{k,base:2,payload:{...payload,general:[{...web,url:""}]}},400);
+  assert.equal(await call("leads",windows,{k,base:2,payload:{...payload,general:[web]}}),3);
+  assert.deepEqual((await call("leads?offset=0",android))[0].body.general,[web]);
   await call("backup",android,undefined,403);
   const backup=(op,data,code=200)=>call("backup/"+op+"?generation="+k+"&part=0",windows,data,code);
   await backup("start",{});

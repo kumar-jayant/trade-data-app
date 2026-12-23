@@ -51,7 +51,8 @@ try {
   assert(url.startsWith("https://"+name+".") && /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url),"Use the exact Worker URL");
   for(const [role,token] of [["windows",secrets.WINDOWS_KEY],["android",secrets.ANDROID_KEY]]) {
     const response=await fetch(url+"/v1/session",{redirect:"error",headers:{Authorization:"Bearer "+token}});
-    assert(response.ok && (await response.json()).role===role,"Deployment check failed. Retry after DNS is ready.");
+    const session=await response.json();
+    assert(response.ok && session.contacts===2 && session.role===role,"Deployment check failed. Retry after DNS is ready.");
   }
   save(join(dir,"worker.json"),{url});
   console.log("Ready. Open this private file locally to pair both apps:",secretFile);
