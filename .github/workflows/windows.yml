@@ -23,17 +23,16 @@ jobs:
           $env:TDA_CHROMIUM = "C:\Program Files\Google\Chrome\Application\chrome.exe"
           if (!(Test-Path $env:TDA_CHROMIUM)) { throw "Chrome is missing" }
           cargo test --locked --test mock_site -- --nocapture
-      - name: Build Windows executables
-        run: cargo build --locked --release --bins
+      - name: Build Windows executable
+        run: cargo build --locked --release --bin trade_data_app
       - name: Stage Windows package
         shell: pwsh
         run: |
           $files = @(
             'target/release/trade_data_app.exe',
-            'target/release/trade-agent.exe',
             'ENRICHMENT.md',
             'README-WINDOWS.md',
-            'CHANGELOG-3.2.1.md'
+            'CHANGELOG-3.2.2.md'
           )
           New-Item -ItemType Directory -Path 'windows-package'
           foreach ($file in $files) {
@@ -42,6 +41,6 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: trade-data-windows-3.2.1
+          name: trade-data-windows-3.2.2
           path: windows-package/
           if-no-files-found: error

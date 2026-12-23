@@ -80,40 +80,27 @@ impl App {
                 muted(ui, "If the website changes its form, put an edited copy of fill.js in the data folder; it replaces the built-in one.");
             });
             ui.add_space(8.0);
-            card(ui,"AI Enrichment",|ui|{
-                save |= ui.checkbox(&mut self.settings.ai.enabled,"Enable AI enrichment").changed();
-                ui.label("Provider: Codex CLI with ChatGPT sign-in");
-                for (label,path,extension) in [
-                    ("Codex CLI",&mut self.settings.ai.codex,"exe"),
-                    ("Obscura",&mut self.settings.ai.obscura,"exe"),
-                    ("Trade Agent",&mut self.settings.ai.agent,"exe"),
-                    ("Enrichment guide",&mut self.settings.ai.instructions,"md"),
-                ] {
-                    ui.horizontal(|ui|{
-                        ui.label(label);
-                        save |= ui.add(egui::TextEdit::singleline(path).hint_text("Automatic").desired_width(300.)).changed();
-                        if ui.button("Browse…").clicked(){
-                            if let Some(file)=rfd::FileDialog::new().add_filter(label,&[extension]).pick_file(){
-                                *path=file.to_string_lossy().into_owned();
-                                save=true;
-                            }
+            card(ui,"Enrichment browser",|ui|{
+                ui.horizontal(|ui|{
+                    ui.label("Obscura executable");
+                    save |= ui.add(egui::TextEdit::singleline(&mut self.settings.ai.obscura).hint_text("Automatic").desired_width(300.)).changed();
+                    if ui.button("Browse…").clicked(){
+                        if let Some(file)=rfd::FileDialog::new().add_filter("Obscura",&["exe"]).pick_file(){
+                            self.settings.ai.obscura=file.to_string_lossy().into_owned();
+                            save=true;
                         }
-                    });
-                }
-                ui.horizontal_wrapped(|ui|{
-                    save |= ui.add(egui::DragValue::new(&mut self.settings.ai.company_timeout).range(15..=900).prefix("Company timeout ").suffix(" s")).changed();
-                    save |= ui.add(egui::DragValue::new(&mut self.settings.ai.batch_timeout).range(60..=7200).prefix("Batch timeout ").suffix(" s")).changed();
-                    save |= ui.add(egui::DragValue::new(&mut self.settings.ai.retries).range(0..=2).prefix("Temporary AI retries ")).changed();
-                    if ui.add_enabled(self.set.ai_probe.is_none(),egui::Button::new("Test connection")).clicked(){
-                        let config=self.settings.ai.clone();
-                        self.set.ai_result=None;
-                        self.set.ai_error=None;
-                        self.set.ai_probe=Some(super::jobs::spawn(&self.ctx,move |_|crate::ai::test_connection(&config)));
                     }
                 });
+                if ui.add_enabled(self.set.ai_probe.is_none(),egui::Button::new("Test Obscura")).clicked(){
+                    let path=self.settings.ai.path();
+                    self.set.ai_result=None;
+                    self.set.ai_error=None;
+                    self.set.ai_probe=Some(super::jobs::spawn(&self.ctx,move |_|crate::agent::doctor(&path)));
+                }
                 if super::jobs::poll(&mut self.set.ai_probe,&mut self.set.ai_result,&mut self.set.ai_error){ui.spinner();}
                 if let Some(result)=&self.set.ai_result{ui.label(result);}
                 if let Some(error)=&self.set.ai_error{ui.colored_label(egui::Color32::DARK_RED,error);}
+                if ui.button("Command Console").clicked(){self.page=super::Page::Console;}
             });
             ui.add_space(8.0);
             card(ui, "Backup and restore", |ui| {
@@ -146,6 +133,7 @@ impl App {
                 self.settings.max_delay_s = self.settings.min_delay_s;
             }
             self.settings.save();
+            self.command_service.set_browser(self.settings.ai.clone());
         }
         if reapply {
             let s: Settings = self.settings.clone();
@@ -166,8 +154,8 @@ impl App {
                 }
             }
         }
-        if restore && (self.pair.enabled() || self.collect.running() || self.desk.ai_running()) {
-            self.toast("Disconnect sync and stop collection and enrichment before restoring a backup.");
+        if restore && (self.pair.enabled() || self.collect.running() || self.console.busy()) {
+            self.toast("Disconnect sync and MCP and finish active commands before restoring a backup.");
             return;
         }
         if restore {

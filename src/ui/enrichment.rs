@@ -1,9 +1,8 @@
 use super::{App,jobs};
 use crate::{contacts,db::{Db,Person},enrich::{self,Row}};
 use eframe::egui::{self,Ui};
-use rusqlite::{params,OptionalExtension};
+use rusqlite::params;
 use std::{collections::BTreeSet,time::{Duration,Instant}};
-use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
 
 #[derive(Default)]
 pub struct Desk {
@@ -11,24 +10,15 @@ pub struct Desk {
     need:[bool;3], config:enrich::Config, chosen:BTreeSet<i64>,
     rows:Option<Vec<Row>>, task:Option<jobs::Job<Vec<Row>>>, error:Option<String>,
     loaded:Option<Instant>, notice:String, pub editor:Option<Editor>,
-    request:Option<(i64,String,String)>, checked:Option<Instant>,
-    ai_job:Option<jobs::Job<String>>,
-    ai_result:Option<String>,
-    ai_error:Option<String>,
-    ai_progress:Arc<Mutex<String>>,
-    ai_cancel:Arc<AtomicBool>,
     diagnostics:bool,
     queue_report:Option<serde_json::Value>,
-}
-impl Drop for Desk {
-    fn drop(&mut self){self.ai_cancel.store(true,Ordering::Relaxed);}
 }
 impl Desk {
     pub fn open(&mut self,id:i64){
         self.editor=Some(Editor{id,kind:"email".into(),..Default::default()});
     }
     fn selection(&self)->Vec<i64>{self.chosen.iter().copied().collect()}
-    pub(super) fn ai_running(&self)->bool{self.ai_job.is_some()}
+    pub(super) fn refresh_rows(&mut self){self.loaded=None;self.queue_report=None;}
 }
 #[derive(Default)]
 pub struct Editor {
@@ -38,9 +28,6 @@ impl App {
     pub fn show_enrichment(&mut self,ui:&mut Ui){
         let mut export=None;
         let s=&mut self.desk;
-        let was_running=s.ai_job.is_some();
-        jobs::poll(&mut s.ai_job,&mut s.ai_result,&mut s.ai_error);
-        if was_running && s.ai_job.is_none(){s.loaded=None;s.queue_report=None;}
         jobs::poll(&mut s.task,&mut s.rows,&mut s.error);
         ui.horizontal_wrapped(|ui|{
             ui.heading("Enrichment");
@@ -56,6 +43,7 @@ impl App {
                 crate::logging::event("enrichment","refresh_requested",true,None,None);
             }
             if ui.button("Queue diagnostics").clicked(){s.diagnostics=!s.diagnostics;}
+            if ui.button("Command Console").clicked(){self.page=super::Page::Console;}
             if ui.button("Review Detail contacts").clicked(){self.page=super::Page::DetailReview;}
             if s.task.is_some(){ui.spinner();}
         });
@@ -80,16 +68,6 @@ impl App {
                 None=>{ui.label("QUEUE_READ: Refresh after checking database access.");}
             }
         }
-        if s.ai_job.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(700));
-            ui.horizontal(|ui|{
-                ui.spinner();
-                if let Ok(progress)=s.ai_progress.lock(){ui.label(progress.as_str());}
-                if ui.button("Pause batch").clicked(){s.ai_cancel.store(true,Ordering::Relaxed);}
-            });
-        }
-        if let Some(msg)=&s.ai_result {ui.label(msg);}
-        if let Some(msg)=&s.ai_error {ui.colored_label(egui::Color32::DARK_RED,msg);}
         let busy=s.rows.as_ref().is_some_and(|v|v.iter().any(|r|r.active && matches!(r.state.as_str(),"Running"|"Queued")));
         if busy {ui.ctx().request_repaint_after(Duration::from_secs(2));}
         if s.task.is_none() && s.loaded.is_none_or(|t|t.elapsed().as_secs()>=if busy{3}else{30}){
@@ -113,7 +91,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut s.config.days).range(1..=730).suffix(" days before repeat"));
                 ui.checkbox(&mut s.config.force,"Force recent");
             });
-            ui.label("Use trade-agent enrich next for queued jobs. Resume requeues interrupted work and invalidates old job IDs.");
+            ui.label("AI tools claim queued companies through the Command Console connection. Resume invalidates old job IDs.");
         });
         if let Some(e)=&s.error{ui.colored_label(egui::Color32::DARK_RED,e);}
         let Some(data)=s.rows.as_ref() else{return};
@@ -142,31 +120,14 @@ impl App {
         let leads=!s.opportunities;
         let mut action="";
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(!ids.is_empty() && self.settings.ai.enabled && s.ai_job.is_none(),egui::Button::new("Run AI"))
-                .on_disabled_hover_text("Enable AI Enrichment in Settings, then select companies.").clicked(){
-                let config=self.settings.ai.clone();
-                let queue=s.config;
-                let targets=ids.clone();
-                let progress=Arc::clone(&s.ai_progress);
-                let cancel=Arc::clone(&s.ai_cancel);
-                cancel.store(false,Ordering::Relaxed);
-                if let Ok(mut text)=progress.lock(){*text="Starting batch".into();}
-                s.ai_result=None;
-                s.ai_error=None;
-                s.ai_job=Some(jobs::spawn(&self.ctx,move |db|{
-                    crate::ai::run_batch(&config,db,&targets,leads,queue,||!cancel.load(Ordering::Relaxed),|message|{
-                        if let Ok(mut text)=progress.lock(){*text=message;}
-                    })
-                }));
-            }
-            for cmd in ["Enrich selected","Pause","Resume","Stop","Retry","Add to CRM","Export"]{
+            for cmd in ["Queue for AI","Pause","Resume","Stop","Retry","Add to CRM","Export"]{
                 if leads && cmd=="Add to CRM"{continue}
                 if ui.add_enabled(!ids.is_empty() || (cmd=="Export" && !visible.is_empty()),egui::Button::new(cmd)).clicked(){action=cmd;}
             }
         });
         if !action.is_empty() {
             let result=match action{
-                "Enrich selected"|"Retry"=>{
+                "Queue for AI"|"Retry"=>{
                     let targets=ids.iter().filter(|id|action!="Retry" || data.iter().any(|r|r.id==**id && matches!(r.state.as_str(),"Failed"|"Stopped"))).copied().collect::<Vec<_>>();
                     enrich::queue_batch(&self.db,&targets,s.config,"",action=="Retry").map(|result|{
                         let skips=result.skipped.iter().map(|(reason,n)|format!("{reason} {n}")).collect::<Vec<_>>().join(" · ");
@@ -231,42 +192,7 @@ impl App {
             if changed{s.loaded=None;self.crm.dirty=true;self.companies.detail_dirty=true;}
             if !open{s.editor=None;}
         }
-        ctx.request_repaint_after(Duration::from_secs(2));
-        if s.checked.is_none_or(|t|t.elapsed().as_secs()>=2) {
-            s.checked=Some(Instant::now());
-            s.request=self.db.conn.query_row("SELECT id,action,payload FROM agent_requests WHERE decision='pending' AND created>unixepoch()-600 ORDER BY id LIMIT 1",[],
-                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().unwrap_or_default();
-        }
-        let Some((id,cmd,kind))=s.request.clone() else{return};
-        let mut decision=None;
-        egui::Window::new("Local agent request").collapsible(false).show(ctx,|ui|{
-            ui.heading(format!("{cmd} {kind}"));
-            let mut enabled=true;
-            if cmd=="collection start" {
-                let p=&self.collect.params;
-                ui.label(format!("{}  {} → {}\nProduct {}   HS {}\nImporter {} {}   Exporter {} {}",p.trade_type,p.date_from,p.date_to,p.product,p.hs_code,p.importer,p.importer_country,p.exporter,p.exporter_country));
-                enabled=!self.collect.running() && self.collect.manual.is_none() && [&p.product,&p.hs_code,&p.importer,&p.exporter,&p.importer_country,&p.exporter_country].iter().any(|x|!x.trim().is_empty());
-                ui.label("Check the current Collect form before approving.");
-            }
-            if cmd=="export"{ui.label("Choose the destination for all approved contacts in this list.");}
-            if cmd=="collection stop"{enabled=self.collect.running();}
-            ui.horizontal(|ui|{
-                if ui.add_enabled(enabled,egui::Button::new("Approve")).clicked(){decision=Some(true);}
-                if ui.button("Deny").clicked(){decision=Some(false);}
-            });
-        });
-        if let Some(ok)=decision{
-            s.request=None;
-            let n=self.db.conn.execute("UPDATE agent_requests SET decision=? WHERE id=? AND decision='pending' AND created>unixepoch()-600",params![if ok{"approved"}else{"denied"},id]);
-            if ok && matches!(n,Ok(1)){
-                match cmd.as_str(){
-                    "export"=>self.export_directory(kind=="lead",&[]),
-                    "collection start"=>self.start_run(None,self.collect.params.clone()),
-                    "collection stop"=>if let Some(r)=&self.collect.run{let _=r.tx.send(crate::scraper::Cmd::Stop);},
-                    _=>{}
-                }
-            }
-        }
+
     }
 }
 

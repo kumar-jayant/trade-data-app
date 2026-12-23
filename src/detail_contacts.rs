@@ -126,6 +126,7 @@ pub fn backfill(db: &Db, limit: i64, restart: bool) -> Result<(usize, bool)> {
     Ok((count, end.is_none()))
 }
 
+#[derive(serde::Serialize)]
 pub struct Candidate {
     pub id: i64,
     pub record: i64,

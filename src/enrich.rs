@@ -127,7 +127,7 @@ pub fn diagnostics(db:&Db)->Result<serde_json::Value>{
     let last_success:Option<i64>=db.conn.query_row(
         "SELECT max(completed_at) FROM enrichment WHERE state IN ('Completed','Review','Needs check','Partial','Not found')",[],|r|r.get(0))?;
     let last_error:Option<String>=db.conn.query_row(
-        "SELECT CASE WHEN reason IN ('CAPTCHA','LOGIN','BLOCKED','TIMEOUT','NETWORK','TERMS','AI_LIMIT','AI_AUTH','INVALID_RESULT','AI_PROCESS')
+        "SELECT CASE WHEN reason IN ('CAPTCHA','LOGIN','BLOCKED','TIMEOUT','NETWORK','TERMS','AI_LIMIT','AI_AUTH','INVALID_RESULT','AI_PROCESS','TLS_UNKNOWN_ISSUER')
             THEN reason ELSE 'ERROR' END FROM enrichment WHERE state='Failed' ORDER BY completed_at DESC,id DESC LIMIT 1",[],|r|r.get(0)).optional()?;
     Ok(json!({"desktop_schema":schema,"lead":lead,"opportunity":opp,"last_success":last_success,"last_error":last_error}))
 }

@@ -88,7 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_rec_sample ON records(is_sample);
 
 // ------------------------------------------------------------------ data types
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RecordRow {
     pub id: i64,
     pub search_id: i64,
@@ -299,7 +299,7 @@ impl Filter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CompanyInfo {
     pub id: i64,
     pub name: String,
@@ -309,7 +309,7 @@ pub struct CompanyInfo {
     pub starred: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CompanyRow {
     pub id: i64,
     pub name: String,
@@ -327,7 +327,7 @@ pub struct Contact {
     pub value: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Lead {
     pub id: i64,
     pub name: String,
@@ -336,7 +336,7 @@ pub struct Lead {
     pub contacts: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchRow {
     pub id: i64,
     pub created_at: String,
@@ -348,7 +348,7 @@ pub struct SearchRow {
     pub rows: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MergeRow {
     pub id: i64,
     pub from_id: i64,
@@ -359,7 +359,7 @@ pub struct MergeRow {
     pub undone: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Suggestion {
     pub a: i64,
     pub a_name: String,
@@ -368,7 +368,7 @@ pub struct Suggestion {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Totals {
     pub records: i64,
     pub amount: f64,
@@ -379,7 +379,7 @@ pub struct Totals {
     pub no_amount: i64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Overview {
     pub records: i64,
     pub samples: i64,
@@ -417,14 +417,14 @@ pub enum PriceGroup {
     Importer,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PricePoint {
     pub label: String,
     pub price: f64,
     pub n: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Outlier {
     pub id: i64,
     pub price: f64,
@@ -1057,7 +1057,7 @@ impl Db {
         let (w, mut vals) = f.where_clause();
         let col = SORT_COLS.iter().find(|(n, _)| *n == sort).map(|(_, c)| *c).unwrap_or("r.id");
         let sql = format!(
-            "SELECT {REC_COLS} FROM records r WHERE {w} ORDER BY {col} {} LIMIT ? OFFSET ?",
+            "SELECT {REC_COLS} FROM records r WHERE {w} ORDER BY {col} {}, r.id ASC LIMIT ? OFFSET ?",
             if desc { "DESC" } else { "ASC" }
         );
         vals.push(Value::Integer(limit));
@@ -1739,14 +1739,14 @@ mod v3_tests {
 }
 
 // ------------------------------------------------------------------ V3 intelligence
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PricePanel { pub n: i64, pub min: f64, pub p25: f64, pub median: f64, pub p75: f64, pub max: f64 }
 impl PricePanel {
     /// Low / Medium / High from the number of priced shipments.
     pub fn confidence(&self) -> &'static str { if self.n >= 30 { "High" } else if self.n >= 8 { "Medium" } else { "Low" } }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Opp {
     pub id: i64, pub name: String, pub country: String, pub shipments: i64, pub suppliers: i64,
     pub kg: f64, pub value: f64, pub last: String, pub score: i64, pub reason: String,
@@ -1809,11 +1809,11 @@ impl Db {
 pub const STATUSES: &[&str] = &["New prospect", "Researching", "Contact identified", "Initial email sent", "Follow-up pending", "Replied",
     "Discussion ongoing", "Quotation sent", "Negotiation", "Customer acquired", "Not interested", "On hold"];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CrmLead { pub id: i64, pub name: String, pub status: String, pub next_due: String, pub last: String }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TodayItem { pub task_id: i64, pub company_id: i64, pub name: String, pub due: String, pub note: String, pub overdue: bool }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CrmData { pub people: Vec<Person>, pub templates: Vec<Template>, pub profile: Option<BuyerProfile>, pub leads: Vec<CrmLead>, pub today: Vec<TodayItem>, pub not_contacted: Vec<(i64, String)>, pub timeline: Vec<(String, String, String)> }
 
 impl Db {
@@ -1865,9 +1865,9 @@ impl Db {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Person { pub id: i64, pub name: String, pub role: String, pub email: String, pub phone: String }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Template { pub id: i64, pub name: String, pub subject: String, pub body: String }
 
 impl Db {
@@ -1905,9 +1905,9 @@ pub fn mailto(t: &Template, company: &str, contact: &str, to: &str) -> String {
     format!("mailto:{}?subject={}&body={}", pct_encode(to.trim()).replace("%40", "@"), pct_encode(&f(&t.subject)), pct_encode(&f(&t.body)))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SupplierRow { pub name: String, pub country: String, pub shipments: i64, pub first: String, pub last: String, pub status: &'static str }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct BuyerProfile {
     pub shipments: i64, pub first: String, pub last: String, pub kg: f64, pub value: f64, pub avg_kg: f64,
     pub median_pkg: f64, pub market_pkg: f64, pub suppliers: Vec<SupplierRow>, pub hs: Vec<(String, i64)>, pub ports: Vec<(String, i64)>,
@@ -1978,7 +1978,7 @@ mod crm_tests {
 }
 
 // ------------------------------------------------------------------ V3 product groups
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Product { pub id: i64, pub name: String, pub hs_prefixes: String, pub include_words: String, pub exclude_words: String }
 
 fn split_list(s: &str) -> Vec<String> {

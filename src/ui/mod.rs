@@ -1,5 +1,6 @@
 pub mod analysis;
 mod collect;
+mod console;
 mod companies;
 mod dashboard;
 pub mod jobs;
@@ -36,6 +37,7 @@ pub enum Page {
     Leads,
     Opps,
     Enrich,
+    Console,
     DetailReview,
     Activity,
     Crm,
@@ -61,6 +63,9 @@ pub struct App {
     pub set: settings_view::SettingsState,
     pub tools: tools::ToolsState,
     pub desk: enrichment::Desk,
+    pub console: console::State,
+    pub command_service: crate::commands::Service,
+    control_window_attached: bool,
     pub detail_review: review::DetailReview,
     pub activity: review::Activity,
     pub opps: opps::OppsState,
@@ -94,6 +99,7 @@ impl App {
             "cleanup" => Page::Cleanup,
             "leads" => Page::Leads,
             "enrich" => Page::Enrich,
+            "console" => Page::Console,
             "opps" => Page::Opps,
             "crm" => Page::Crm,
             "report" => Page::Report,
@@ -108,6 +114,7 @@ impl App {
         if let Ok(hs) = std::env::var("TDA_PRODUCT_HS") {
             product.filter.hs = hs;
         }
+        let command_service=crate::commands::Service::new(db_path(),settings.ai.clone());
         App {
             ctx: cc.egui_ctx.clone(),
             db,
@@ -125,6 +132,9 @@ impl App {
             set: Default::default(),
             tools: Default::default(),
             desk: Default::default(),
+            console: Default::default(),
+            command_service,
+            control_window_attached: false,
             detail_review: Default::default(),
             activity: Default::default(),
             opps: Default::default(),
@@ -206,6 +216,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
         ],
     ),
     ("DATA & SYSTEM", &[(Page::Cleanup, regular::BROOM, "Clean up"), (Page::Activity, regular::FILE_ARROW_UP, "Activity Logs"),
+        (Page::Console, regular::GEAR, "Command Console"),
         (Page::Report, regular::FILE_ARROW_UP, "Report"), (Page::Settings, regular::GEAR, "Settings")]),
 ];
 
@@ -278,7 +289,17 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.control_window_attached {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle)=frame.window_handle() {
+                if let RawWindowHandle::Win32(window)=handle.as_raw(){
+                    self.command_service.attach_window(window.hwnd.get());
+                    self.control_window_attached=true;
+                }
+            }
+        }
+        self.poll_command_approvals(ctx);
         ctx.set_zoom_factor(self.settings.zoom.clamp(0.8, 1.8));
         self.poll_collect();
         self.poll_pair();
@@ -368,6 +389,7 @@ impl eframe::App for App {
                 Page::Cleanup => self.show_cleanup(ui),
                 Page::Leads => self.show_leads(ui),
                 Page::Enrich => self.show_enrichment(ui),
+                Page::Console => self.show_console(ui),
                 Page::DetailReview => self.show_detail_review(ui),
                 Page::Activity => self.show_activity(ui),
                 Page::Opps => self.show_opps(ui),
