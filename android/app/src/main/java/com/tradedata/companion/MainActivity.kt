@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.work.*
 import kotlinx.coroutines.*
 import org.json.JSONObject
+import org.json.JSONArray
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -49,7 +50,8 @@ class MainActivity:ComponentActivity() {
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var account by remember { mutableStateOf(false) }
-    var dueOnly by remember { mutableStateOf(false) }
+    var section by remember { mutableStateOf("Home") }
+    val dueOnly=section=="Follow-ups"
     fun runJob(job:suspend ()->JSONObject) {
         if(busy) return
         busy=true
@@ -76,7 +78,18 @@ class MainActivity:ComponentActivity() {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
             TextButton(onClick={selected="";account=false}) { Text(if(selected!="" || account) "‹  Buyers" else "TRADE   /   CRM") }
             TextButton(onClick=toggle) { Text(if(dark) "Light" else "Dark") }
-            if(data.has("owner")) TextButton(onClick={ account=!account;selected="" }) { Text("Account") }
+            
+        }
+        if(data.has("owner") && selected.isEmpty()) {
+            ScrollableTabRow(selectedTabIndex=if(account) 3 else listOf("Home","Leads","Follow-ups").indexOf(section),edgePadding=0.dp) {
+                for(tab in listOf("Home","Leads","Follow-ups","Settings")) {
+                    Tab(selected=if(account) tab=="Settings" else section==tab,onClick={
+                        account=tab=="Settings"
+                        if(!account) section=tab
+                        search=""
+                    },text={Text(tab)})
+                }
+            }
         }
         if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if(message.isNotEmpty()) {
@@ -111,7 +124,8 @@ class MainActivity:ComponentActivity() {
                 }
             } else {
                 val rows=data.leads().records()
-                Text("Buyer desk",style=MaterialTheme.typography.headlineLarge)
+                Text(if(section=="Home") "Buyer desk" else section,style=MaterialTheme.typography.headlineMedium)
+                if(section=="Home")
                 Card(Modifier.fillMaxWidth(),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.primaryContainer)) {
                     Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         Text("${rows.size} leads   •   ${dueToday(data)} due   •   ${rows.count {it.optBoolean("dirty")}} pending",style=MaterialTheme.typography.titleMedium)
@@ -121,21 +135,24 @@ class MainActivity:ComponentActivity() {
                     }
                 }
                 Row {
-                    TextButton(onClick={dueOnly=!dueOnly}) { Text(if(dueOnly) "Show all" else "Due today & overdue") }
+                    TextButton(onClick={section=if(dueOnly) "Leads" else "Follow-ups"}) { Text(if(dueOnly) "All leads" else "Due & overdue") }
                     TextButton(enabled=!busy,onClick={runJob { Store.sync(ctx) }}) {Text("Sync now")}
                 }
                 Field("Search buyers, people or phone",search){search=it}
                 val filtered=rows.filter { r ->
                     val b=r.body()
-                    (b.getString("name")+" "+b.getJSONArray("people")).contains(search,true) &&
+                    (b.getString("name")+" "+b.optJSONArray("general")+" "+b.getJSONArray("people")).contains(search,true) &&
                     (!dueOnly || b.getJSONArray("tasks").objects().any{!it.getBoolean("done") && it.getString("due")<=LocalDate.now().toString()})
-                }.sortedBy { it.body().getString("name") }
+                }.sortedBy { r -> if(dueOnly) r.body().getJSONArray("tasks").objects().filter{!it.getBoolean("done")}.minOfOrNull{it.getString("due")} ?: "" else r.body().getString("name") }
                 if(filtered.isEmpty()) Text("No matching leads. Add buyers to CRM on Windows and sync.")
                 LazyColumn(verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     items(filtered,key={it.getString("key")}) { item ->
                         Card(Modifier.fillMaxWidth().clickable { selected=item.getString("key") }) {
                             Column(Modifier.padding(16.dp)) {
                                 Text(item.body().getString("name"),style=MaterialTheme.typography.titleMedium)
+                                if(dueOnly) for(t in item.body().getJSONArray("tasks").objects().filter{!it.getBoolean("done") && it.getString("due")<=LocalDate.now().toString()})
+                                    Text(t.getString("due")+"   "+t.getString("note"))
+                                else Text(item.body().optString("summary"),style=MaterialTheme.typography.bodySmall)
                                 Text(if(item.has("conflict")) "Resolve changes" else item.body().getString("status"),color=MaterialTheme.colorScheme.primary)
                             }
                         }
@@ -152,7 +169,7 @@ class MainActivity:ComponentActivity() {
 
 @Composable private fun Detail(row:JSONObject,busy:Boolean,save:(JSONObject,String)->Unit) {
     val ctx=LocalContext.current
-    var body by remember { mutableStateOf(row.body().copyJson()) }
+    var body by remember { mutableStateOf(row.body().contactSchema()) }
     var menu by remember { mutableStateOf(false) }
     var date by remember { mutableStateOf(LocalDate.now().plusDays(1).toString()) }
     var note by remember { mutableStateOf("") }
@@ -184,26 +201,22 @@ class MainActivity:ComponentActivity() {
                 }
             }
             Field("Buyer notes",body.optString("notes")) { v->change{it.put("notes",v)} }
+            Text("Company contacts",style=MaterialTheme.typography.titleLarge)
+            ContactFields(body.getJSONArray("general"),true,{f->change { f(it.getJSONArray("general")) }},::open)
             Text("People",style=MaterialTheme.typography.titleLarge)
             Text("Enter a name and include the country code for calls.",style=MaterialTheme.typography.bodySmall)
             body.getJSONArray("people").objects().forEachIndexed { i,p ->
                 Card {
                     Column(Modifier.padding(12.dp)) {
-                        for(k in listOf("name","role","email","phone")) {
+                        for(k in listOf("name","role")) {
                             Field(k.replaceFirstChar{it.uppercase()},p.optString(k)){v->change {it.getJSONArray("people").getJSONObject(i).put(k,v)}}
                         }
-                        val number=p.optString("phone").filter { it in '0'..'9' }
-                        Row {
-                            if(number.isNotBlank()) {
-                                TextButton(onClick={open("tel:+"+number,Intent.ACTION_DIAL)}){Text("Call")}
-                                TextButton(onClick={open("https://wa.me/"+number)}){Text("WhatsApp")}
-                            }
-                            if(p.optString("email").isNotBlank()) TextButton(onClick={open("mailto:"+Uri.encode(p.getString("email")),Intent.ACTION_SENDTO)}){Text("Email")}
-                        }
+                        ContactFields(p.getJSONArray("values"),false,{f->change { f(it.getJSONArray("people").getJSONObject(i).getJSONArray("values")) }},::open)
+                        TextButton(onClick={change { it.getJSONArray("people").remove(i) }}){Text("Remove person")}
                     }
                 }
             }
-            TextButton(onClick={change {it.getJSONArray("people").put(JSONObject().put("name","").put("role","").put("email","").put("phone",""))}}) {Text("+ Add contact")}
+            TextButton(onClick={change {it.getJSONArray("people").put(JSONObject().put("name","").put("role","").put("email","").put("phone","").put("values",JSONArray()))}}) {Text("+ Add contact")}
             Text("Follow-ups",style=MaterialTheme.typography.titleLarge)
             body.getJSONArray("tasks").objects().forEachIndexed { i,t ->
                 Row {
@@ -217,8 +230,9 @@ class MainActivity:ComponentActivity() {
                 change {it.getJSONArray("tasks").put(JSONObject().put("note",note).put("due",date).put("done",false))}
                 note=""
             }){Text("Add follow-up")}
-            Button(modifier=Modifier.fillMaxWidth(),enabled=!busy && body.getJSONArray("people").objects().all { it.optString("name").isNotBlank() },onClick={
-                val updated=body.copyJson()
+            if(!body.copyJson().prepareContacts()) Text("Complete or remove blank, invalid or duplicate contacts.",color=MaterialTheme.colorScheme.error)
+            Button(modifier=Modifier.fillMaxWidth(),enabled=!busy && body.copyJson().prepareContacts() && body.getJSONArray("people").objects().all { it.optString("name").isNotBlank() },onClick={
+                val updated=body.copyJson().apply { prepareContacts() }
                 updated.getJSONArray("activities").put(JSONObject().put("kind","Android edit").put("text",updated.getString("status"))
                     .put("at",LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))))
                 save(updated,"")
@@ -228,6 +242,32 @@ class MainActivity:ComponentActivity() {
                 Text(it.optString("at")+"   "+it.optString("kind")+"   "+it.optString("text"))
             }
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable private fun ContactFields(values:JSONArray,company:Boolean,edit:((JSONArray)->Unit)->Unit,open:(String,String)->Unit) {
+    for((index,v) in values.objects().withIndex()){
+        val kind=v.getString("kind")
+        val text=v.getString("value")
+        Field(kind.replaceFirstChar{it.uppercase()},text){ next -> edit{it.put(index,manualContact(kind,next))} }
+        Text(listOf("source","date","confidence").map{v.optString(it)}.filter{it.isNotBlank()}.joinToString("  •  "),style=MaterialTheme.typography.bodySmall)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            if(text.isNotBlank() && kind=="phone"){
+                val digits=text.filter{it in '0'..'9'}.removePrefix("00")
+                TextButton(onClick={open("tel:"+Uri.encode(text),Intent.ACTION_DIAL)}){Text("Call")}
+                TextButton(onClick={open("https://wa.me/"+digits,Intent.ACTION_VIEW)}){Text("WhatsApp")}
+            }
+            if(kind=="email" && text.isNotBlank()) TextButton(onClick={open("mailto:"+Uri.encode(text),Intent.ACTION_SENDTO)}){Text("Email")}
+            if(v.optString("url").startsWith("https://")) TextButton(onClick={open(v.getString("url"),Intent.ACTION_VIEW)}){Text("Source")}
+            TextButton(onClick={edit{it.remove(index)}}){Text("Remove")}
+        }
+    }
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        for(k in if(company) listOf("email","phone","website","address") else listOf("email","phone")){
+            val limit=if(k=="email") 4 else 3
+            if(company || values.objects().count{it.getString("kind")==k}<limit)
+                TextButton(onClick={edit{it.put(manualContact(k,""))}}){Text("+ "+k)}
         }
     }
 }

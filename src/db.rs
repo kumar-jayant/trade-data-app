@@ -1311,8 +1311,8 @@ impl Db {
         let mut st = self.conn.prepare(
             "SELECT c.id, c.name, c.is_forwarder, \
              (SELECT COUNT(*) FROM records r WHERE (r.exporter_co=c.id OR r.importer_co=c.id) AND r.hidden=0 AND r.is_sample=0) AS n, \
-             (SELECT group_concat(kind||': '||value, '  |  ') FROM contacts k WHERE k.company_id=c.id) \
-             FROM companies c WHERE c.merged_into IS NULL AND EXISTS (SELECT 1 FROM contacts k WHERE k.company_id=c.id) \
+             (SELECT group_concat(kind||': '||value, '  |  ') FROM contacts k WHERE k.status='approved' AND k.company_id=c.id) \
+             FROM companies c WHERE c.merged_into IS NULL AND EXISTS (SELECT 1 FROM contacts k WHERE k.status='approved' AND k.company_id=c.id) \
              AND (?1 OR c.is_forwarder=0) ORDER BY n DESC LIMIT ?2",
         )?;
         let v = st
