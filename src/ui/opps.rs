@@ -27,7 +27,10 @@ impl App {
             self.opps.products = self.db.list_products().unwrap_or_default();
             let pid = self.opps.product;
             self.opps.markets = if pid>0 {self.db.country_prices(pid).unwrap_or_default()} else {vec![]};
-            self.opps.job = Some(jobs::spawn(&self.ctx, move |db| Ok((db.opportunities(200, pid)?, db.price_panel("", "", pid)?))));
+            self.opps.job = Some(jobs::spawn(&self.ctx, move |db| {
+                let leads=db.crm_data(None)?.leads.into_iter().map(|l|l.id).collect::<std::collections::HashSet<_>>();
+                Ok((db.opportunities(usize::MAX,pid)?.into_iter().filter(|o|!leads.contains(&o.id)).take(200).collect(),db.price_panel("","",pid)?))
+            }));
         }
         heading(ui, "Opportunities");
         muted(ui, "Importers ranked for prospecting. The score (0-100) is a sorting aid, not a chance of winning the buyer.");
@@ -51,7 +54,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.opps.chosen.is_empty(),egui::Button::new(format!("Add {} selected to CRM",self.opps.chosen.len()))).clicked() {
                 match self.db.add_selected(&self.opps.chosen.iter().copied().collect::<Vec<_>>()) {
-                    Ok(()) => { self.opps.chosen.clear(); self.crm.dirty=true; self.toast("Selected buyers added"); },
+                    Ok(()) => { self.opps.chosen.clear(); self.opps.dirty=true; self.crm.dirty=true; self.toast("Selected buyers added"); },
                     Err(e) => self.opps.err=Some(e.to_string())
                 }
             }

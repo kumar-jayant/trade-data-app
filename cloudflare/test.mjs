@@ -35,6 +35,12 @@ try {
   assert.equal(await call("leads",android,{k,base:1,payload}),2);
   assert.equal(await call("leads",windows,{k,base:1,payload}),0);
   assert.equal((await call("leads?offset=0"))[0].body.people[0].phone,"+12025550101");
+  const web={kind:"email",value:"info@buyer.example",source:"web",url:"https://buyer.example/contact",status:"approved",confidence:"High",date:"2026-01-01"};
+  await call("leads",windows,{k,base:2,payload:{...payload,general:[{...web,status:"pending"}]}},400);
+  await call("leads",android,{k,base:2,payload:{...payload,general:[web,web]}},400);
+  await call("leads",windows,{k,base:2,payload:{...payload,general:[{...web,url:""}]}},400);
+  assert.equal(await call("leads",windows,{k,base:2,payload:{...payload,general:[web]}}),3);
+  assert.deepEqual((await call("leads?offset=0",android))[0].body.general,[web]);
   await call("backup",android,undefined,403);
   const backup=(op,data,code=200)=>call("backup/"+op+"?generation="+k+"&part=0",windows,data,code);
   await backup("start",{});

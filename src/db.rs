@@ -1743,8 +1743,8 @@ impl Db {
     /// Importers ranked for prospecting. Score = activity 25 + recency 20 + volume 15 + supplier opportunity 10 + relevance 30 (visible rows).
     pub fn opportunities(&self, limit: usize, product: i64) -> Result<Vec<Opp>> {
         let mut st = self.conn.prepare(
-            "SELECT COALESCE(c.merged_into,c.id) cid, COUNT(*), COUNT(DISTINCT r.exporter_co), SUM(COALESCE(r.kg,0)), SUM(COALESCE(r.amount,0)), MAX(r.trade_date), MAX(r.importer_country) \
-             FROM records r JOIN companies c ON c.id=r.importer_co \
+            "SELECT c.id cid, COUNT(*), COUNT(DISTINCT r.exporter_co), SUM(COALESCE(r.kg,0)), SUM(COALESCE(r.amount,0)), MAX(r.trade_date), MAX(r.importer_country) \
+             FROM records r JOIN contact_owner m ON m.id=r.importer_co JOIN companies c ON c.id=m.owner \
              WHERE COALESCE(r.hidden,0)=0 AND COALESCE(r.is_sample,0)=0 AND c.is_unknown=0 AND c.is_forwarder=0 AND (?1=0 OR r.product_id=?1) \
              GROUP BY cid")?;
         let rows: Vec<(i64, i64, i64, f64, f64, String, String)> = st

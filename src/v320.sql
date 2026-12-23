@@ -9,6 +9,12 @@ ALTER TABLE contacts ADD COLUMN status TEXT NOT NULL DEFAULT 'approved';
 ALTER TABLE contacts ADD COLUMN candidate TEXT NOT NULL DEFAULT '';
 ALTER TABLE contacts ADD COLUMN designation TEXT NOT NULL DEFAULT '';
 ALTER TABLE contacts ADD COLUMN job INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS company_merge_parent ON companies(merged_into);
+CREATE VIEW contact_owner AS
+ WITH RECURSIVE owners(id,owner) AS (
+ SELECT id,id FROM companies WHERE merged_into IS NULL AND is_unknown=0 AND upper(trim(name)) NOT IN ('','UNKNOWN','N/A','NA','-')
+ UNION ALL SELECT c.id,p.owner FROM companies c JOIN owners p ON c.merged_into=p.id
+ ) SELECT id,owner FROM owners;
 CREATE INDEX contact_match ON contacts(company_id,kind,norm);
 CREATE INDEX contacts_person ON contacts(person_id,kind,status);
 CREATE TRIGGER remove_person_values AFTER DELETE ON people BEGIN

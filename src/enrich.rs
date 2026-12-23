@@ -30,7 +30,7 @@ fn profile(c:&Connection,id:i64)->Result<Row>{
         |r|Ok(Row{id:r.get(0)?,name:r.get(1)?,stage:r.get(2)?,state:r.get(3)?,error:r.get(4)?,last_run:r.get(5)?,active:r.get(6)?,pages:r.get(7)?,..Default::default()}))?;
     (row.country,row.product)=c.query_row("SELECT CASE WHEN count(DISTINCT nullif(trim(importer_country),''))=1 THEN max(importer_country) ELSE '' END,
         coalesce(group_concat(DISTINCT coalesce(p.name,'')||' '||coalesce(r.hs_code,'')),'')
-        FROM records r LEFT JOIN products p ON p.id=r.product_id WHERE r.importer_co=? AND r.hidden=0 AND r.is_sample=0",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        FROM records r LEFT JOIN products p ON p.id=r.product_id WHERE r.importer_co IN (WITH RECURSIVE family(id) AS (SELECT ? UNION ALL SELECT c.id FROM companies c JOIN family f ON c.merged_into=f.id) SELECT id FROM family) AND r.hidden=0 AND r.is_sample=0",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     row.missing=missing(c,id)?;
     Ok(row)
 }
@@ -205,4 +205,68 @@ pub fn review(db:&Db,id:i64,selected:Option<i64>,approve:bool)->Result<usize>{
     }
     tx.commit()?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn buyer()->Db{
+        let d=Db::open_memory().unwrap();
+        d.conn.execute_batch("INSERT INTO companies(id,name,norm) VALUES(1,'Buyer','BUYER');
+            INSERT INTO records(importer_co,importer_country,hs_code,trade_date) VALUES(1,'India','1006','2026-01-02');").unwrap();
+        d.manual_value(1,0,0,"website","https://buyer.example").unwrap();
+        d
+    }
+    fn submission(name:&str)->Submission{
+        serde_json::from_value(json!({"company_id":1,"name":name,"country":"India","match_by":"domain","evidence":"buyer.example",
+            "values":[{"kind":"email","value":"person@buyer.example","source_url":"https://buyer.example/team","source_type":"official","person":"Person","designation":"Owner"}]})).unwrap()
+    }
+    #[test]
+    fn resume_review_promote_and_export(){
+        let db=buyer();
+        assert_eq!(queue(&db,&[1,1],Config::default()).unwrap(),1);
+        let old=next(&db,false,10).unwrap();
+        assert_eq!(old.len(),1);
+        assert!(next(&db,false,10).unwrap().is_empty());
+        control(&db,&[1],"Pause").unwrap();
+        assert!(next(&db,false,10).unwrap().is_empty());
+        control(&db,&[1],"Resume").unwrap();
+        let new=next(&db,false,10).unwrap();
+        assert!(submit(&db,old[0]["job_id"].as_str().unwrap(),submission("Buyer")).is_err());
+        let lease=new[0]["job_id"].as_str().unwrap();
+        assert_eq!(submit(&db,lease,submission("Buyer")).unwrap(),"Review");
+        assert!(submit(&db,lease,submission("Buyer")).is_err());
+        assert!(db.list_people(1).unwrap().is_empty());
+        assert_eq!(review(&db,1,None,true).unwrap(),1);
+        assert_eq!(db.list_people(1).unwrap()[0].email,"person@buyer.example");
+        db.add_selected(&[1]).unwrap();
+        assert!(list(&db,false).unwrap().is_empty());
+        assert_eq!(list(&db,true).unwrap().len(),1);
+        assert_eq!(queue(&db,&[1],Config::default()).unwrap(),0);
+        assert_eq!(queue(&db,&[1],Config{force:true,..Default::default()}).unwrap(),1);
+        let again=next(&db,true,1).unwrap();
+        submit(&db,again[0]["job_id"].as_str().unwrap(),submission("Buyer")).unwrap();
+        assert_eq!(contacts::all(&db.conn,1).unwrap().len(),2);
+        assert_eq!(db.list_contacts(1).unwrap()[0].value,"https://buyer.example");
+        for ext in ["csv","xlsx"]{
+            let file=std::env::temp_dir().join(format!("td-directory-{}.{ext}",std::process::id()));
+            assert_eq!(crate::export::directory(&db,true,&[],&file).unwrap(),1);
+            assert!(file.metadata().unwrap().len()>100);
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    #[test]
+    fn wrong_company_stays_out_of_approved_contacts(){
+        let db=buyer();
+        queue(&db,&[1],Config::default()).unwrap();
+        let jobs=next(&db,false,10).unwrap();
+        let lease=jobs[0]["job_id"].as_str().unwrap();
+        let mut b=submission("Buyer");
+        b.values[0].source_url.clear();
+        assert!(submit(&db,lease,b).is_err());
+        assert_eq!(submit(&db,lease,submission("Wrong company")).unwrap(),"Needs check");
+        assert_eq!(review(&db,1,None,true).unwrap(),0);
+        assert!(db.list_people(1).unwrap().is_empty());
+        assert_eq!(db.list_contacts(1).unwrap().len(),1);
+    }
 }

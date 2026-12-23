@@ -104,6 +104,7 @@ impl Db {
         ensure!(!p.name.trim().is_empty(),"Name required");
         let tx=self.conn.unchecked_transaction()?;
         let id=if p.id==0 {
+            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM people WHERE company_id=? AND lower(trim(name))=lower(?))",params![co,p.name.trim()],|r|r.get::<_,bool>(0))?,"Person exists. Edit their contact values.");
             tx.execute("INSERT INTO people(company_id,name,role) VALUES(?,?,?)",params![co,p.name.trim(),p.role.trim()])?;
             tx.last_insert_rowid()
         } else {
@@ -124,14 +125,16 @@ impl Db {
 
 pub fn trade(c:&Connection,search:Option<(i64,i64)>)->Result<usize>{
     let (sid,page)=search.unwrap_or((0,0));
-    let mut q=c.prepare("SELECT exporter_co,importer_co,raw_json FROM records WHERE (?1=0 OR (search_id=?1 AND page_no=?2)) AND json_valid(raw_json)")?;
+    let owners=c.prepare("SELECT id,owner FROM contact_owner")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
+    let mut q=c.prepare(if sid==0 {"SELECT exporter_co,importer_co,raw_json FROM records WHERE ?1=0 AND ?2=0 AND json_valid(raw_json)"}else{
+        "SELECT exporter_co,importer_co,raw_json FROM records WHERE search_id=?1 AND page_no=?2 AND json_valid(raw_json)"})?;
     let mut rows=q.query(params![sid,page])?;
     let mut count=0;
     let mut seen=std::collections::HashSet::new();
     while let Some(r)=rows.next()? {
         let raw:serde_json::Value=serde_json::from_str(&r.get::<_,String>(2)?)?;
         for (side,kind,key) in [(0,"email","Exporter Email"),(0,"phone","Exporter Tel."),(0,"address","Exporter Address"),(1,"email","lmporter Mailbox"),(1,"phone","lmporter Tel."),(1,"address","Importer Address"),(1,"email","Importer Mailbox"),(1,"phone","Importer Tel.")] {
-            let Some(co)=r.get::<_,Option<i64>>(side)?.filter(|id|*id>0) else {continue};
+            let Some(&co)=r.get::<_,Option<i64>>(side)?.and_then(|id|owners.get(&id)) else {continue};
             let Some(s)=raw[key].as_str() else {continue};
             for val in s.split(|ch| kind!="address" && matches!(ch,','|';'|'/'|'|'|'\n')) {
                 let Ok(norm)=normalize(kind,val) else {continue};
@@ -155,4 +158,16 @@ fn no_overwrite_and_limits(){
     assert!(d.manual_value(1,0,0,"phone","+919999912345").is_err());
     assert!(d.manual_value(1,0,0,"email","invalid").is_err());
     assert_eq!(all(&d.conn,1).unwrap().len(),5);
+}
+
+#[test]
+fn mapped_trade_values_are_idempotent(){
+    let d=Db::open_memory().unwrap();
+    d.conn.execute_batch(r#"INSERT INTO companies(id,name,norm,merged_into) VALUES(1,'Owner','owner',NULL),(2,'Old','old',1),(3,'Earlier','earlier',2),(4,'Seller','seller',NULL);
+    INSERT INTO records(importer_co,exporter_co,raw_json) VALUES(3,4,'{"lmporter Mailbox":"buyer@buyer.example","lmporter Tel.":"+91 12345 67890","Exporter Email":"seller@seller.example"}');"#).unwrap();
+    assert_eq!(trade(&d.conn,None).unwrap(),3);
+    assert_eq!(trade(&d.conn,None).unwrap(),0);
+    assert_eq!(d.list_contacts(1).unwrap().len(),2);
+    assert_eq!(d.list_contacts(4).unwrap()[0].value,"seller@seller.example");
+    assert!(d.list_contacts(3).unwrap().is_empty());
 }

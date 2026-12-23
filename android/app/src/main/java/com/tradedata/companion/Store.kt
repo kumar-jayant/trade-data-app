@@ -179,7 +179,11 @@ fun JSONObject.contactSchema():JSONObject {
 
 fun JSONObject.prepareContacts():Boolean {
     val lists=mutableListOf(getJSONArray("general"))
-    for(p in getJSONArray("people").objects()) lists.add(p.getJSONArray("values"))
+    for(p in getJSONArray("people").objects()) {
+        val entries=p.getJSONArray("values")
+        if(entries.objects().count{it.getString("kind")=="email"}>4 || entries.objects().count{it.getString("kind")=="phone"}>3) return false
+        lists.add(entries)
+    }
     for(list in lists){
         val seen=mutableSetOf<String>()
         for(v in list.objects()){
@@ -187,9 +191,9 @@ fun JSONObject.prepareContacts():Boolean {
             val value=v.getString("value").trim()
             val digits=value.filter { it in '0'..'9' }
             if(value.isEmpty() || value.length>1024 || value.any { it.code<32 }) return false
-            if(kind=="email" && !android.util.Patterns.EMAIL_ADDRESS.matcher(value).matches()) return false
+            if(kind=="email" && (!Regex("""(?i)^[a-z0-9_+.%'-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}$""").matches(value) || value.contains("..") || value.startsWith(".") || value.contains(".@"))) return false
             if(kind=="phone" && (digits.length !in 7..15 || digits.all{it=='0'} || !value.matches(Regex("[+]?[-0-9 ().]+")))) return false
-            if(kind=="website" && !android.util.Patterns.WEB_URL.matcher(value).matches()) return false
+            if(kind=="website" && !Regex("""(?i)^(https?://)?[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,63}(/[^ ]*)?$""").matches(value)) return false
             if(!seen.add(kind+" "+if(kind=="phone") digits.removePrefix("00") else value.lowercase())) return false
             v.put("value",value)
         }

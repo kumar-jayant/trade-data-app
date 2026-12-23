@@ -138,3 +138,15 @@ fn execute(db:&Db,cmd:&str,opts:BTreeMap<&str,&str>)->Result<Value>{
     }
     Ok(Value::Array(output))
 }
+
+#[test]
+fn approval_only_and_field_allowlist(){
+    let d=Db::open_memory().unwrap();
+    let request=execute(&d,"collection start",BTreeMap::new()).unwrap();
+    assert_eq!(request["status"],"approval required");
+    assert!(execute(&d,"companies",BTreeMap::from([("--fields","device_key")])).is_err());
+    assert!(execute(&d,"export",BTreeMap::from([("--type","lead"),("--file","out.csv")])).is_err());
+    for cmd in ["companies","prices","contacts","follow-ups","collection status","opportunities"]{
+        assert_eq!(execute(&d,cmd,BTreeMap::new()).unwrap(),json!([]));
+    }
+}

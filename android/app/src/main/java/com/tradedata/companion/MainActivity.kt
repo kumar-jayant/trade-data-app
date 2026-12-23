@@ -32,10 +32,11 @@ class MainActivity:ComponentActivity() {
         WorkManager.getInstance(this).enqueueUniquePeriodicWork("refresh",ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<Refresh>(15,TimeUnit.MINUTES).build())
         setContent {
-            var dark by remember { mutableStateOf(false) }
+            val prefs=remember { getSharedPreferences("appearance",MODE_PRIVATE) }
+            var dark by remember { mutableStateOf(prefs.getBoolean("dark",false)) }
             val scheme=if(dark) darkColorScheme(primary=Color(0xFF7CDCC9)) else lightColorScheme(primary=Color(0xFF006B60),background=Color(0xFFF5F8F7))
             MaterialTheme(colorScheme=scheme) { Surface(Modifier.fillMaxSize(),color=scheme.background) {
-                Dashboard(dark) { dark=!dark }
+                Dashboard(dark) { dark=!dark; prefs.edit().putBoolean("dark",dark).apply() }
             } }
         }
     }
@@ -78,7 +79,7 @@ class MainActivity:ComponentActivity() {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
             TextButton(onClick={selected="";account=false}) { Text(if(selected!="" || account) "‹  Buyers" else "TRADE   /   CRM") }
             TextButton(onClick=toggle) { Text(if(dark) "Light" else "Dark") }
-            
+
         }
         if(data.has("owner") && selected.isEmpty()) {
             ScrollableTabRow(selectedTabIndex=if(account) 3 else listOf("Home","Leads","Follow-ups").indexOf(section),edgePadding=0.dp) {

@@ -25,6 +25,7 @@ pub struct CrmState {
     pub np: crate::db::Person,
     pub gmail: Option<GSession>,
     pub tmpl: usize,
+    pub recipient: String,
 }
 
 pub struct GSession {
@@ -212,7 +213,16 @@ impl App {
                                         egui::ComboBox::from_id_salt("tmpl").selected_text(&t.name).show_ui(ui, |ui| {
                                             for (i, x) in d.templates.iter().enumerate() { if ui.selectable_label(self.crm.tmpl == i, &x.name).clicked() { self.crm.tmpl = i; } }
                                         });
-                                        let who = d.people.iter().find(|p| !p.email.is_empty());
+                                        let recipients=crate::contacts::all(&self.db.conn,l.id).unwrap_or_default().into_iter()
+                                            .filter(|v|v.status=="approved" && v.kind=="email")
+                                            .map(|v|crate::db::Person{email:v.value,name:d.people.iter().find(|p|p.id==v.person).map(|p|p.name.clone()).unwrap_or_default(),..Default::default()}).collect::<Vec<_>>();
+                                        if !recipients.iter().any(|p|p.email==self.crm.recipient){
+                                            self.crm.recipient=recipients.first().map(|p|p.email.clone()).unwrap_or_default();
+                                        }
+                                        egui::ComboBox::from_id_salt(("recipient",l.id)).selected_text(&self.crm.recipient).show_ui(ui,|ui|{
+                                            for p in &recipients{ui.selectable_value(&mut self.crm.recipient,p.email.clone(),format!("{} {}",p.name,p.email));}
+                                        });
+                                        let who=recipients.iter().find(|p|p.email==self.crm.recipient);
                                         let tip = if who.is_some() { "Opens a pre-filled email in your mail app. You review and press Send there. The app logs it and sets a 3-day follow-up." } else { "Add a contact person with an email first." };
                                         if icon_button(ui, ic::ENVELOPE, "Draft in Gmail", "Opens Gmail in the app's browser window and fills the email. You sign in yourself. Nothing is sent until you press Approve and send here.", who.is_some() && self.crm.gmail.as_ref().map(|g| g.finished).unwrap_or(true)).clicked() {
                                             if let Some(w) = who {
@@ -268,7 +278,7 @@ impl App {
             self.crm.np=Default::default();
             self.crm.quote.clear(); self.crm.note.clear(); self.crm.date.clear(); self.crm.stage.clear();
             self.crm.data=None;
-            self.crm.sel = Some(id); self.crm.dirty = true; }
+            self.crm.np=Default::default();self.crm.recipient.clear();self.crm.sel = Some(id); self.crm.dirty = true; }
         if let Some(id) = open { self.open_company(id); }
         for a in acts { self.crm_do(a); break; }
     }

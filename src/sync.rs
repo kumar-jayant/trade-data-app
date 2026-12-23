@@ -210,7 +210,8 @@ mod tests {
         INSERT INTO companion(company_id,remote_id) VALUES(1,'local')").unwrap();
         let before=snapshot(&db.conn,1).unwrap();
         let mut phone=before.clone();
-        phone.people.push(Person{name:"A".into(),values:vec![Value::manual("phone","+12025550101")],phone:"+12025550101".into(),..Default::default()});
+        phone.general.push(Value::manual("website","https://buyer.example"));
+        phone.people.push(Person{name:"A".into(),email:"owner@buyer.example".into(),values:vec![Value::manual("phone","+12025550101"),Value::manual("email","owner@buyer.example"),Value::manual("email","second@buyer.example")],phone:"+12025550101".into(),..Default::default()});
         let change=Conflict{id:1,local:before,remote:Remote{key:"local".into(),rev:1,body:phone.clone()}};
         change.resolve(&db,true).unwrap();
         assert_eq!(snapshot(&db.conn,1).unwrap(),phone);
