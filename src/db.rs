@@ -2156,7 +2156,7 @@ mod upgrade_tests {
             Db::migrate(&old);
             old.execute_batch(include_str!("v4.sql")).unwrap();
             crate::contacts::migrate(&old).unwrap();
-            old.execute_batch("INSERT INTO companies(id,name) VALUES(17,'Test buyer');
+            old.execute_batch("INSERT INTO companies(id,name,norm) VALUES(17,'Test buyer','TEST BUYER');
                 INSERT INTO enrichment(company,state,active,reason) VALUES(17,'Failed',0,'Stopped');").unwrap();
         }
         for _ in 0..2 {
@@ -2172,5 +2172,20 @@ mod upgrade_tests {
         assert_eq!(copy.query_row("SELECT state FROM enrichment WHERE company=17",[],|r|r.get::<_,String>(0)).unwrap(),"Failed");
         drop(copy);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn upgrade_error_rolls_back_additive_schema() {
+        let old=Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        Db::migrate(&old);
+        old.execute_batch(include_str!("v4.sql")).unwrap();
+        crate::contacts::migrate(&old).unwrap();
+        old.execute_batch("CREATE TABLE detail_contact_scan (existing TEXT)").unwrap();
+        assert!(Db::upgrade_desktop(&old,None).is_err());
+        let column_count:i64=old.query_row("SELECT count(*) FROM pragma_table_info('enrichment') WHERE name='batch_id'",[],|r|r.get(0)).unwrap();
+        assert_eq!(column_count,0);
+        let version_count:i64=old.query_row("SELECT count(*) FROM sqlite_master WHERE name='desktop_schema'",[],|r|r.get(0)).unwrap();
+        assert_eq!(version_count,0);
     }
 }
