@@ -451,7 +451,8 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
-        if path.exists() && path.metadata()?.len()>0 {
+        let existing = path.exists() && path.metadata()?.len() > 0;
+        if existing {
             let pre = Connection::open(path)?;
             let upgraded: bool = pre.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('contact_schema','companion') GROUP BY type HAVING count(*)=2)",[], |r|r.get(0))?;
             if !upgraded {
@@ -468,7 +469,33 @@ impl Db {
         Self::migrate(&conn);
         conn.execute_batch(include_str!("v4.sql"))?;
         crate::contacts::migrate(&conn)?;
+        Self::upgrade_desktop(&conn, existing.then_some(path))?;
         Ok(Db { conn })
+    }
+
+    fn upgrade_desktop(conn: &Connection, original: Option<&Path>) -> Result<()> {
+        let upgraded = |db: &Connection| -> rusqlite::Result<bool> {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='desktop_schema')", [], |row| row.get(0))
+        };
+        if upgraded(conn)? { return Ok(()); }
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if upgraded(&tx)? { return Ok(()); }
+        if let Some(path) = original {
+            // This reader sees the committed WAL snapshot while the upgrade holds the writer lock.
+            let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let backup = path.with_file_name(format!("backup_pre_321_{}.sqlite", chrono::Local::now().format("%Y%m%d_%H%M%S_%f")));
+            source.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+            let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let integrity: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            anyhow::ensure!(integrity == "ok", "Pre-upgrade backup failed its integrity check");
+            drop(copy);
+            std::fs::OpenOptions::new().write(true).open(backup)?.sync_all()?;
+        }
+        tx.execute_batch(include_str!("v321.sql"))?;
+        let integrity: String = tx.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        anyhow::ensure!(integrity == "ok", "Desktop database upgrade failed its integrity check");
+        tx.commit()?;
+        Ok(())
     }
 
     /// Adds columns that older (V1) databases do not have yet.
@@ -511,6 +538,7 @@ impl Db {
         Self::migrate(&conn);
         conn.execute_batch(include_str!("v4.sql"))?;
         crate::contacts::migrate(&conn)?;
+        Self::upgrade_desktop(&conn, None)?;
         Ok(Db { conn })
     }
 
@@ -675,6 +703,7 @@ impl Db {
         }
         crate::contacts::trade(&tx,Some((search_id,page_no)))?;
         crate::detail::index(&tx,Some((search_id,page_no)))?;
+        crate::detail_contacts::index_page(&tx, search_id, page_no)?;
         tx.execute("UPDATE searches SET pages_done=?2,rows=(SELECT count(*) FROM records WHERE search_id=?1) WHERE id=?1",params![search_id,page_no])?;
         tx.commit()?;
         Ok(n)
@@ -2109,5 +2138,54 @@ mod report_tests {
         let p: i64 = c.query_row("SELECT COUNT(*) FROM people", [], |r| r.get(0)).unwrap();
         assert_eq!(p, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_preserves_v320_rows_and_makes_one_verified_backup() {
+        let folder=std::env::temp_dir().join(format!("trade-upgrade-{:032x}",rand::random::<u128>()));
+        std::fs::create_dir(&folder).unwrap();
+        let path=folder.join("trade.sqlite");
+        {
+            let old=Connection::open(&path).unwrap();
+            old.execute_batch(SCHEMA).unwrap();
+            Db::migrate(&old);
+            old.execute_batch(include_str!("v4.sql")).unwrap();
+            crate::contacts::migrate(&old).unwrap();
+            old.execute_batch("INSERT INTO companies(id,name,norm) VALUES(17,'Test buyer','TEST BUYER');
+                INSERT INTO enrichment(company,state,active,reason) VALUES(17,'Failed',0,'Stopped');").unwrap();
+        }
+        for _ in 0..2 {
+            let upgraded=Db::open(&path).unwrap();
+            let state:String=upgraded.conn.query_row("SELECT state FROM enrichment WHERE company=17",[],|r|r.get(0)).unwrap();
+            assert_eq!(state,"Stopped");
+        }
+        let backups:Vec<_>=std::fs::read_dir(&folder).unwrap().filter_map(|entry|entry.ok())
+            .filter(|entry|entry.file_name().to_string_lossy().starts_with("backup_pre_321_")).collect();
+        assert_eq!(backups.len(),1);
+        let copy=Connection::open(backups[0].path()).unwrap();
+        assert_eq!(copy.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+        assert_eq!(copy.query_row("SELECT state FROM enrichment WHERE company=17",[],|r|r.get::<_,String>(0)).unwrap(),"Failed");
+        drop(copy);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn upgrade_error_rolls_back_additive_schema() {
+        let old=Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        Db::migrate(&old);
+        old.execute_batch(include_str!("v4.sql")).unwrap();
+        crate::contacts::migrate(&old).unwrap();
+        old.execute_batch("CREATE TABLE detail_contact_scan (existing TEXT)").unwrap();
+        assert!(Db::upgrade_desktop(&old,None).is_err());
+        let column_count:i64=old.query_row("SELECT count(*) FROM pragma_table_info('enrichment') WHERE name='batch_id'",[],|r|r.get(0)).unwrap();
+        assert_eq!(column_count,0);
+        let version_count:i64=old.query_row("SELECT count(*) FROM sqlite_master WHERE name='desktop_schema'",[],|r|r.get(0)).unwrap();
+        assert_eq!(version_count,0);
     }
 }

@@ -1,7 +1,7 @@
 [package]
 default-run = "trade_data_app"
 name = "trade_data_app"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 
 [dependencies]
@@ -26,6 +26,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 strsim = "0.11.1"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "time", "macros", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 opt-level = 3

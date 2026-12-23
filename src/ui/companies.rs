@@ -175,6 +175,10 @@ impl App {
                 ui.columns(2, |c| {
                     card(&mut c[0], "Contacts", |ui| {
                         if ui.button("Manage people and values").clicked(){self.desk.open(d.info.id);}
+                        if ui.button("Review contacts from Detail").clicked(){
+                            self.detail_review.set_scope(crate::detail_contacts::Scope::Company(d.info.id));
+                            self.page=super::Page::DetailReview;
+                        }
                         for ct in &d.contacts {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&ct.kind).color(MUTED));

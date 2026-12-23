@@ -11,6 +11,7 @@ mod enrichment;
 mod crm;
 mod pair;
 mod report;
+mod review;
 pub mod theme;
 pub mod widgets;
 
@@ -35,6 +36,8 @@ pub enum Page {
     Leads,
     Opps,
     Enrich,
+    DetailReview,
+    Activity,
     Crm,
     Pair,
     Report,
@@ -58,6 +61,8 @@ pub struct App {
     pub set: settings_view::SettingsState,
     pub tools: tools::ToolsState,
     pub desk: enrichment::Desk,
+    pub detail_review: review::DetailReview,
+    pub activity: review::Activity,
     pub opps: opps::OppsState,
     pub crm: crm::CrmState,
     pub pair: pair::Pair,
@@ -120,6 +125,8 @@ impl App {
             set: Default::default(),
             tools: Default::default(),
             desk: Default::default(),
+            detail_review: Default::default(),
+            activity: Default::default(),
             opps: Default::default(),
             crm: Default::default(),
             pair: Default::default(),
@@ -181,6 +188,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
             (Page::Dashboard, regular::HOUSE, "Dashboard"),
             (Page::Offline, regular::MAGNIFYING_GLASS, "Offline search"),
             (Page::Enrich, regular::MAGNIFYING_GLASS, "Enrichment"),
+            (Page::DetailReview, regular::ADDRESS_BOOK, "Review Detail contacts"),
             (Page::Opps, regular::TARGET, "Opportunities"),
             (Page::Crm, regular::HANDSHAKE, "CRM"),
             (Page::Pair, regular::DEVICE_MOBILE, "Companion"),
@@ -197,7 +205,8 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
             (Page::Leads, regular::ADDRESS_BOOK, "Leads"),
         ],
     ),
-    ("DATA & SYSTEM", &[(Page::Cleanup, regular::BROOM, "Clean up"), (Page::Report, regular::FILE_ARROW_UP, "Report"), (Page::Settings, regular::GEAR, "Settings")]),
+    ("DATA & SYSTEM", &[(Page::Cleanup, regular::BROOM, "Clean up"), (Page::Activity, regular::FILE_ARROW_UP, "Activity Logs"),
+        (Page::Report, regular::FILE_ARROW_UP, "Report"), (Page::Settings, regular::GEAR, "Settings")]),
 ];
 
 use egui_phosphor::regular;
@@ -295,6 +304,7 @@ impl eframe::App for App {
                         ui.add_space(2.0);
                         for (p, icon, label) in items.iter() {
                             if nav_item(ui, icon, label, self.page == *p).clicked() {
+                                if self.page!=*p {crate::logging::event("navigation","screen_changed",true,None,None);}
                                 self.page = *p;
                             }
                         }
@@ -358,6 +368,8 @@ impl eframe::App for App {
                 Page::Cleanup => self.show_cleanup(ui),
                 Page::Leads => self.show_leads(ui),
                 Page::Enrich => self.show_enrichment(ui),
+                Page::DetailReview => self.show_detail_review(ui),
+                Page::Activity => self.show_activity(ui),
                 Page::Opps => self.show_opps(ui),
                 Page::Crm => self.show_crm(ui),
                 Page::Pair => self.show_pair(ui),

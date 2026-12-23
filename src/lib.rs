@@ -11,5 +11,8 @@ mod insights;
 mod sync;
 pub mod contacts;
 pub mod detail;
+pub mod detail_contacts;
 pub mod enrich;
 pub mod agent;
+pub mod ai;
+mod process;
