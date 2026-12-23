@@ -12,3 +12,4 @@ mod sync;
 pub mod contacts;
 pub mod detail;
 pub mod enrich;
+pub mod agent;

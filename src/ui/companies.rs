@@ -173,7 +173,8 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.columns(2, |c| {
-                    card(&mut c[0], "Contacts (added by you)", |ui| {
+                    card(&mut c[0], "Contacts", |ui| {
+                        if ui.button("Manage people and values").clicked(){self.desk.open(d.info.id);}
                         for ct in &d.contacts {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&ct.kind).color(MUTED));

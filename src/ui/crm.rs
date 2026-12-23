@@ -168,6 +168,7 @@ impl App {
                                 for (label, d) in [("Follow up tomorrow", 1), ("Follow up in 3 days", 3), ("Follow up next week", 7)] {
                                     if icon_button(ui, ic::CALENDAR_PLUS, label, "Replaces the open follow-up.", true).clicked() { acts.push(Act::Quick(l.id, "Follow-up set", d)); }
                                 }
+                                if ui.button("All contacts").clicked(){self.desk.open(l.id);}
                                 if ui.button("Open profile").clicked() { open = Some(l.id); }
                             });
                             ui.label(&self.crm.signals);

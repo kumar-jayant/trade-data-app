@@ -7,6 +7,7 @@ mod offline;
 mod settings_view;
 mod tools;
 mod opps;
+mod enrichment;
 mod crm;
 mod pair;
 mod report;
@@ -33,6 +34,7 @@ pub enum Page {
     Cleanup,
     Leads,
     Opps,
+    Enrich,
     Crm,
     Pair,
     Report,
@@ -55,6 +57,7 @@ pub struct App {
     pub compare: analysis::CompareState,
     pub set: settings_view::SettingsState,
     pub tools: tools::ToolsState,
+    pub desk: enrichment::Desk,
     pub opps: opps::OppsState,
     pub crm: crm::CrmState,
     pub pair: pair::Pair,
@@ -85,6 +88,7 @@ impl App {
             "settings" => Page::Settings,
             "cleanup" => Page::Cleanup,
             "leads" => Page::Leads,
+            "enrich" => Page::Enrich,
             "opps" => Page::Opps,
             "crm" => Page::Crm,
             "report" => Page::Report,
@@ -115,6 +119,7 @@ impl App {
             compare: Default::default(),
             set: Default::default(),
             tools: Default::default(),
+            desk: Default::default(),
             opps: Default::default(),
             crm: Default::default(),
             pair: Default::default(),
@@ -175,6 +180,7 @@ const NAV: &[(&str, &[(Page, &str, &str)])] = &[
         &[
             (Page::Dashboard, regular::HOUSE, "Dashboard"),
             (Page::Offline, regular::MAGNIFYING_GLASS, "Offline search"),
+            (Page::Enrich, regular::MAGNIFYING_GLASS, "Enrichment"),
             (Page::Opps, regular::TARGET, "Opportunities"),
             (Page::Crm, regular::HANDSHAKE, "CRM"),
             (Page::Pair, regular::DEVICE_MOBILE, "Companion"),
@@ -267,6 +273,7 @@ impl eframe::App for App {
         ctx.set_zoom_factor(self.settings.zoom.clamp(0.8, 1.8));
         self.poll_collect();
         self.poll_pair();
+        self.desk_windows(ctx);
         let k = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
         if ctx.input_mut(|i| i.consume_shortcut(&k)) {
             self.palette_open = !self.palette_open;
@@ -350,6 +357,7 @@ impl eframe::App for App {
                 Page::Compare => self.show_compare(ui),
                 Page::Cleanup => self.show_cleanup(ui),
                 Page::Leads => self.show_leads(ui),
+                Page::Enrich => self.show_enrichment(ui),
                 Page::Opps => self.show_opps(ui),
                 Page::Crm => self.show_crm(ui),
                 Page::Pair => self.show_pair(ui),
