@@ -79,8 +79,11 @@ fn activity_event(module:&'static str,action:&'static str,success:bool,count:Opt
 }
 
 pub fn activity()->Vec<Event>{
+    activity_at(&crate::settings::data_dir())
+}
+
+pub(crate) fn activity_at(dir:&std::path::Path)->Vec<Event>{
     let Ok(_guard)=EVENTS.lock() else{return Vec::new()};
-    let dir=crate::settings::data_dir();
     ["activity.jsonl","activity.jsonl.1"].into_iter().filter_map(|name|std::fs::read_to_string(dir.join(name)).ok())
         .flat_map(|text|text.lines().rev().filter_map(|line|serde_json::from_str(line).ok()).collect::<Vec<_>>()).collect()
 }

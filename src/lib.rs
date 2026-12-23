@@ -14,5 +14,10 @@ pub mod detail;
 pub mod detail_contacts;
 pub mod enrich;
 pub mod agent;
-pub mod ai;
+pub mod commands;
+pub mod mcp;
+#[cfg(test)]
+mod mcp_tests;
+mod app_controls;
+mod enrichment_proof;
 mod process;
