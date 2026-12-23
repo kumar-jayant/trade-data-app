@@ -359,6 +359,7 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hint = if cfg!(target_os = "macos") { "Cmd K" } else { "Ctrl K" };
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(270.0, 34.0), egui::Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Search or jump to"));
                         let t = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                         let p = ui.painter();
                         p.rect_filled(rect, 9.0, egui::Color32::from_rgb(243, 245, 248).lerp_to_gamma(ACCENT_SOFT, t * 0.6));

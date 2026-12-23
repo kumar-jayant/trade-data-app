@@ -118,6 +118,7 @@ pub fn bar_list(ui: &mut egui::Ui, items: &[(String, f64)], f: Fmt) -> Option<us
     for (i, (label, v)) in items.iter().enumerate() {
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
         let label_w = (w * 0.45).clamp(90.0, 280.0);
         let val_w = 84.0;
         let bar_x = rect.left() + label_w + 8.0;
@@ -333,6 +334,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let enabled = ui.is_enabled();
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(15.5), egui::Color32::WHITE);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(40.0, 22.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.15);
     if ui.is_rect_visible(rect) {
         let r = rect.translate(vec2(0.0, -2.0 * t));
@@ -353,6 +355,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 /// Left-nav row with an icon.
 pub fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label));
     let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let p = ui.painter();
     if selected {
@@ -388,6 +391,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, desc: &str, enabl
         .min_size(egui::vec2(46.0, 46.0))
         .frame(true);
     let r = ui.add_enabled(enabled, b);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled && ui.is_enabled(), label));
     r.on_hover_ui(|ui| {
         ui.set_max_width(260.0);
         ui.label(egui::RichText::new(label).strong());
